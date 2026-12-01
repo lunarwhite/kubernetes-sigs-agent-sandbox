@@ -26,7 +26,7 @@ Guidance for AI coding agents working in this repository. Human contributors sho
 | [sandbox-router/](sandbox-router/) | Go reverse-proxy router (`bin/sandbox-router`) for HTTP/gRPC routing, authz, and TLS to sandboxes. |
 | [packages/sandboxd/](packages/sandboxd/) | Go in-sandbox daemon (`bin/sandboxd`) providing gRPC process execution, filesystem, and health APIs inside sandbox pods. |
 | [k8s/](k8s/) | Generated CRDs ([k8s/crds/](k8s/crds/)), RBAC (`*.generated.yaml`), and controller manifests. |
-| [helm/](helm/), [olm/](olm/) | Helm chart (`helm/crds/`, `helm/templates/`) and OLM bundle/config. Generated CRDs and RBAC are synced here by `make fix-go-generate`. |
+| [helm/](helm/), [olm/](olm/) | Helm chart (`helm/crds/`, `helm/templates/`) and OLM bundle inputs. `make fix-go-generate` syncs generated CRDs and RBAC into `helm/` (committed) and `olm/config/` (gitignored, see [olm/README.md](olm/README.md)). |
 | [clients/k8s/](clients/k8s/) | **Generated** Kubernetes-style clientset, listers, informers (output of `dev/tools/client-gen-go.sh`). Do not hand-edit. |
 | [clients/go/](clients/go/) | Hand-written high-level Go SDK that wraps the `SandboxClaim` lifecycle and exposes Gateway / port-forward / direct connectivity. Editable. |
 | [clients/python/agentic-sandbox-client/](clients/python/agentic-sandbox-client/) | Hand-written Python SDK. Directory is named `agentic-sandbox-client` but the package publishes to PyPI as **`k8s-agent-sandbox`** — that's the name to import in docs and examples. |
@@ -49,7 +49,7 @@ This repository provides specialized instructions for AI agents in [`.agents/ski
 
 All standard tasks go through the [Makefile](Makefile). Prefer `make` targets over invoking tools directly so CI and local runs stay consistent.
 
-- `make all` — runs `fix-go-generate`, `fix-api-docs`, `build`, `lint-go`, `lint-api`, `test-unit`, `toc-verify`, `verify-olm`. Run this before sending a PR.
+- `make all` — runs `fix-go-generate`, `fix-api-docs`, `build`, `lint-go`, `lint-api`, `test-unit`, `toc-verify`. Run this before sending a PR.
 - `make build` — compiles `bin/manager` (`build-controller`), `bin/sandbox-router` (`build-sandbox-router`), and `bin/sandboxd` (`build-sandboxd`).
 - `make test-unit` — runs Go unit tests (`-race`) across all Go modules in the repo, Python `pytest` suites + `mypy` type checks, TypeScript `vitest` unit tests, and the stress report's browser-script tests (`node --test`) via `dev/tools/test-unit`.
 - `make test-e2e` / `make test-e2e-race` — e2e suite against a kind cluster (much slower; e2e is not raced by default).
@@ -60,7 +60,7 @@ All standard tasks go through the [Makefile](Makefile). Prefer `make` targets ov
 - `make verify-chart-version` / `make bump-chart-version` — verify or bump `helm/Chart.yaml` when files under [helm/](helm/) change.
 - `make deploy-kind` — create a local kind cluster named `agent-sandbox`, build images, deploy the controller, and write the kubeconfig to `bin/KUBECONFIG` (which the e2e suite expects). `EXTENSIONS=true make deploy-kind` to include the extension controllers; `CONTROLLER_ARGS="..."` passes flags to the controller; `CONTROLLER_ONLY=true` (the default) builds/pushes only the controller image (skipping example sidecars; set `CONTROLLER_ONLY=false` to build them). `make delete-kind` tears it down.
 
-After editing anything in [api/](api/), [extensions/api/](extensions/api/), or kubebuilder markers in [controllers/](controllers/) / [extensions/controllers/](extensions/controllers/), run `make all` (or at least `make fix-go-generate`) to regenerate CRDs in [k8s/crds/](k8s/crds/) and [helm/crds/](helm/crds/), RBAC manifests in [k8s/](k8s/) and [helm/templates/](helm/templates/), deepcopy code, the typed clients in [clients/k8s/](clients/k8s/), and synced OLM config under [olm/config/](olm/config/). If [helm/](helm/) manifests change, run `make bump-chart-version`. The exact directives live in [codegen.go](codegen.go). Commit the regenerated output alongside the source change — never hand-edit `zz_generated_*.go`, `*.generated.yaml`, or files under [clients/k8s/](clients/k8s/).
+After editing anything in [api/](api/), [extensions/api/](extensions/api/), or kubebuilder markers in [controllers/](controllers/) / [extensions/controllers/](extensions/controllers/), run `make all` (or at least `make fix-go-generate`) to regenerate CRDs in [k8s/crds/](k8s/crds/) and [helm/crds/](helm/crds/), RBAC manifests in [k8s/](k8s/) and [helm/templates/](helm/templates/), deepcopy code, and the typed clients in [clients/k8s/](clients/k8s/). If [helm/](helm/) manifests change, run `make bump-chart-version`. The exact directives live in [codegen.go](codegen.go). Commit the regenerated output alongside the source change — never hand-edit `zz_generated_*.go`, `*.generated.yaml`, or files under [clients/k8s/](clients/k8s/).
 
 ## Docs site mounts
 

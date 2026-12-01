@@ -1,6 +1,6 @@
 # Standard operator-sdk layout; content is derived from parent k8s/ (see Makefile manifests).
-# Router image remap lives here so `kustomize edit set image`
-# during `make bundle` does not fight verify-olm.
+# `make deploy` uses the router image tag below; `make bundle` sets ROUTER_IMG
+# in a scratch copy instead.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:

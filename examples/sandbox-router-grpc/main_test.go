@@ -48,7 +48,6 @@ import (
 func TestDefaultRouterGRPCEgress(t *testing.T) {
 	for _, path := range []string{
 		"../../sandbox-router/deploy/networkpolicy.yaml",
-		"../../olm/config/sandbox-router/networkpolicy.yaml",
 	} {
 		t.Run(path, func(t *testing.T) {
 			data, err := os.ReadFile(path)

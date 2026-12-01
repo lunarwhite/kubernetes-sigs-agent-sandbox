@@ -1,5 +1,5 @@
 .PHONY: all
-all: fix-go-generate fix-api-docs build lint-go lint-api test-unit toc-verify verify-olm
+all: fix-go-generate fix-api-docs build lint-go lint-api test-unit toc-verify
 
 .PHONY: fix-go-generate
 fix-go-generate:
@@ -223,10 +223,6 @@ toc-verify:
 .PHONY: fix-olm-manifests
 fix-olm-manifests:
 	./dev/tools/fix-olm-manifests
-
-.PHONY: verify-olm
-verify-olm:
-	./dev/tools/verify-olm-manifests
 
 .PHONY: verify-olm-bundle
 verify-olm-bundle:

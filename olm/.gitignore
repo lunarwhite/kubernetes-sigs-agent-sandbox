@@ -11,6 +11,16 @@ Dockerfile.cross
 /bundle/
 /bundle.Dockerfile
 
+# Synced from ../k8s and ../sandbox-router/deploy by `make manifests`, see README.md.
+/config/crd/
+/config/manager/manager.yaml
+/config/network-policy/networkpolicy.yaml
+/config/rbac/extensions_role.yaml
+/config/rbac/extensions_role_binding.yaml
+/config/rbac/role.yaml
+/config/rbac/support.yaml
+/config/sandbox-router/
+
 # Test binary, built with `go test -c`
 *.test
 

@@ -52,7 +52,7 @@ Starting in **v1.0.0**, `v1alpha1` support and conversion webhooks are removed. 
 
 ## Maintaining operator manifests
 
-CRDs, ClusterRoles, and the controller Deployment in this module are **copies** of the main Agent Sandbox tree. They are not authored separately under `olm/config/`.
+CRDs, ClusterRoles, and the controller Deployment in this module are **generated** from the main Agent Sandbox tree. They are not authored or committed under `olm/config/`.
 
 ### Single source of truth
 
@@ -60,11 +60,11 @@ CRDs, ClusterRoles, and the controller Deployment in this module are **copies** 
 | --- | --- | --- |
 | API types and kubebuilder markers | [`api/`](../api/), [`extensions/api/`](../extensions/api/) | Edit Go types and controller RBAC markers |
 | Generated install YAML | [`k8s/`](../k8s/) (`crds/`, `rbac.generated.yaml`, `controller.yaml`, `extensions.controller.yaml`, …) | From the **repo root**: `make fix-go-generate` (or `make all`) |
-| Operator SDK / OLM config | `olm/config/` | From the **repo root**: `make fix-go-generate` (or `make fix-olm-manifests`); equivalent to `make manifests` in this directory |
+| Synced OLM config | The synced paths below, under `olm/config/` (gitignored) | `make manifests` in this directory, which `bundle`, `test`, `deploy`, and the other targets run first |
 
-Contributors should **not** hand-edit the synced paths below. Change the upstream API or manifests, regenerate `k8s/`, then refresh the operator config.
+The synced paths below are generated and gitignored. To change them, change the upstream API or manifests and regenerate `k8s/`. An API change needs no commit under `olm/`.
 
-### Synced paths (do not edit by hand)
+### Synced paths (generated, not committed)
 
 `make copy-k8s-config` (also run as the `manifests` target) copies from `../k8s` (`K8S_ROOT`, default one level above this module):
 
@@ -74,7 +74,7 @@ Contributors should **not** hand-edit the synced paths below. Change the upstrea
 - `k8s/extensions.yaml` → `config/rbac/extensions_role_binding.yaml`
 - `k8s/hardening/networkpolicy.yaml` → `config/network-policy/networkpolicy.yaml`
 - `k8s/controller.yaml` and `k8s/extensions.controller.yaml` → `config/rbac/support.yaml` and `config/manager/manager.yaml` via [`hack/sync-k8s-manifests`](hack/sync-k8s-manifests/) (Namespace, ServiceAccount, bindings, Service, extensions Deployment; image placeholder rewritten for the operator image)
-- `sandbox-router/deploy/*.yaml` → `config/sandbox-router/` (copied, then `hack/sync-k8s-manifests -router-dir` rewrites `metadata.namespace` and `subjects[].namespace` to `agent-sandbox-system` and regenerates `kustomization.yaml` as a resource list). The router image is remapped in `config/default/kustomization.yaml`, so `make bundle` can `kustomize edit set image` without breaking `verify-olm`. **Note:** `rbac-tokenreview.yaml` is copied for reference but excluded from the generated `kustomization.yaml` resources — it grants `system:auth-delegator` which is only needed when `--authz-mode=tokenreview` is enabled (the default is `allow-all`). `networkpolicy.yaml` is included and provides a working default: ingress is open on the proxy port (`--authz-mode` defaults to `allow-all`; set `tokenreview` or tighten `from:`), egress allows pods labeled `agents.x-k8s.io/sandbox-name-hash` on any port (caller-specified via `X-Sandbox-Port`) and the API server (needed because the OLM deployment ships `--cache-enabled=true`). See the comments in the file for tightening guidance.
+- `sandbox-router/deploy/*.yaml` → `config/sandbox-router/` (copied, then `hack/sync-k8s-manifests -router-dir` rewrites `metadata.namespace` and `subjects[].namespace` to `agent-sandbox-system` and regenerates `kustomization.yaml` as a resource list). **Note:** `rbac-tokenreview.yaml` is copied for reference but excluded from the generated `kustomization.yaml` resources — it grants `system:auth-delegator` which is only needed when `--authz-mode=tokenreview` is enabled (the default is `allow-all`). `networkpolicy.yaml` is included and provides a working default: ingress is open on the proxy port (`--authz-mode` defaults to `allow-all`; set `tokenreview` or tighten `from:`), egress allows pods labeled `agents.x-k8s.io/sandbox-name-hash` on any port (caller-specified via `X-Sandbox-Port`) and the API server (needed because the OLM deployment ships `--cache-enabled=true`). See the comments in the file for tightening guidance.
 
 Run from `olm/`:
 
@@ -88,8 +88,8 @@ Other `make` targets (`test`, `deploy`, `bundle`, …) depend on `manifests` and
 
 ### Typical workflow
 
-1. Change API or controller code in the parent repo; run `make fix-go-generate` at the repo root. This regenerates `k8s/` and syncs `olm/config/` (via [`dev/tools/fix-olm-manifests`](../dev/tools/fix-olm-manifests) in [`codegen.go`](../codegen.go)).
-2. Commit the updated `k8s/` output and synced `config/crd/bases/`, `config/rbac/`, and `config/manager/manager.yaml`. Do not commit `bundle/`; see [Releasing a new operator version](#releasing-a-new-operator-version).
+1. Change API or controller code in the parent repo; run `make fix-go-generate` at the repo root. This regenerates `k8s/` and also runs the OLM sync (via [`dev/tools/fix-olm-manifests`](../dev/tools/fix-olm-manifests) in [`codegen.go`](../codegen.go)), so CI catches a change that breaks the sync.
+2. Commit the updated `k8s/` output. Do not commit the synced paths or `bundle/`; see [Releasing a new operator version](#releasing-a-new-operator-version).
 
 ### Operator-only config (safe to edit)
 

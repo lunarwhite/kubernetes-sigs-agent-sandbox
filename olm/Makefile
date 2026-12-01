@@ -101,7 +101,7 @@ help: ## Display this help.
 
 # Parent k8s/ tree (repo root, one level above this module).
 K8S_ROOT ?= ../k8s
-# Output tree for copy-k8s-config (default config/; override for verify dry-runs).
+# Output tree for copy-k8s-config.
 CONFIG_DIR ?= config
 
 .PHONY: copy-k8s-config
@@ -228,7 +228,7 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 	$(KUSTOMIZE) build config/default | $(KUBECTL) apply -f -
 
 .PHONY: undeploy
-undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
+undeploy: manifests kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	$(KUSTOMIZE) build config/default | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
 
 ##@ Dependencies

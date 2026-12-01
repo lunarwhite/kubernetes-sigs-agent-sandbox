@@ -30,7 +30,7 @@ make -s --no-print-directory -C olm bundle VERSION=0.0.0
 after=$(git status --porcelain -- olm/)
 
 if [ "${before}" != "${after}" ]; then
-  echo "'make -C olm bundle' changed tracked files under olm/. If olm/config/ changed, run 'make fix-olm-manifests'."
+  echo "'make -C olm bundle' changed tracked files under olm/:"
   diff <(echo "${before}") <(echo "${after}") || true
   exit 1
 fi
