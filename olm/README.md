@@ -89,7 +89,7 @@ Other `make` targets (`test`, `deploy`, `bundle`, …) depend on `manifests` and
 ### Typical workflow
 
 1. Change API or controller code in the parent repo; run `make fix-go-generate` at the repo root. This regenerates `k8s/` and syncs `olm/config/` (via [`dev/tools/fix-olm-manifests`](../dev/tools/fix-olm-manifests) in [`codegen.go`](../codegen.go)).
-2. Commit the updated `k8s/` output and synced `config/crd/bases/`, `config/rbac/`, and `config/manager/manager.yaml` together with any OLM bundle changes (`make bundle` when publishing).
+2. Commit the updated `k8s/` output and synced `config/crd/bases/`, `config/rbac/`, and `config/manager/manager.yaml`. Do not commit `bundle/`; see [Releasing a new operator version](#releasing-a-new-operator-version).
 
 ### Operator-only config (safe to edit)
 
@@ -97,19 +97,16 @@ OLM and kubebuilder scaffolding that are **not** overwritten by `copy-k8s-config
 
 ### Releasing a new operator version
 
-From `olm/`, after syncing manifests and ensuring the controller image you want is published, set the release version and controller image, generate the OLM bundle, then build and push the bundle image:
+This repository does not commit `bundle/` or bump `VERSION` for releases. After an agent-sandbox release is published and its images are on `registry.k8s.io`, generate the bundle from that release's tag, so its manifests and image tags match the release:
 
 ```sh
-export VERSION=0.4.6
-export IMG=registry.k8s.io/agent-sandbox/agent-sandbox-controller:v${VERSION}
-export IMAGE_TAG_BASE=quay.io/you/agent-sandbox-operator   # required for bundle-build; or set BUNDLE_IMG instead
-
-make bundle
-make bundle-build
-make bundle-push
+git checkout vX.Y.Z
+make -C olm bundle VERSION=X.Y.Z
 ```
 
-`make bundle` refreshes `config/` from `../k8s`, stamps the CSV with `VERSION`, and sets the related image to `IMG`. Set `IMAGE_TAG_BASE` to your OCI registry prefix before `bundle-build` / `bundle-push`; `BUNDLE_IMG` is then `${IMAGE_TAG_BASE}-bundle:v${VERSION}`. Override the full tag with `BUNDLE_IMG` if needed (e.g. `make bundle-push BUNDLE_IMG=quay.io/you/agent-sandbox-operator-bundle:v0.4.6`). You need registry credentials and a container runtime (`docker` or `podman`) for `bundle-build` / `bundle-push`.
+Copy `olm/bundle/` to `operators/agent-sandbox-operator/X.Y.Z/` in [k8s-operatorhub/community-operators](https://github.com/k8s-operatorhub/community-operators) and open a pull request there. You can publish any release this way, at any time, without a pull request to this repository.
+
+`make bundle` refreshes `config/` from `../k8s`, stamps the CSV with `VERSION`, sets the related images to `IMG` and `ROUTER_IMG`, and writes `bundle/` and `bundle.Dockerfile`. To also publish a bundle image, run `make bundle-build bundle-push`. Set `IMAGE_TAG_BASE` to your OCI registry prefix before `bundle-build` / `bundle-push`; `BUNDLE_IMG` is then `${IMAGE_TAG_BASE}-bundle:v${VERSION}`. Override the full tag with `BUNDLE_IMG` if needed (e.g. `make bundle-push BUNDLE_IMG=quay.io/you/agent-sandbox-operator-bundle:v0.4.6`). You need registry credentials and a container runtime (`docker` or `podman`) for `bundle-build` / `bundle-push`.
 
 ### Testing a bundle locally
 
