@@ -207,7 +207,6 @@ class AsyncSandboxClient(Generic[T]):
         # The exit hook holds these two containers, so the client changes them in place and never rebinds them.
         self._active_connection_sandboxes: dict[tuple[str, str], T] = {}
         self._explicit_claims: set[tuple[str, str]] = set()
-        self._failed_deletes: set[tuple[str, str]] = set()
         self._lock = asyncio.Lock()
         self._default_ssl_context = _DefaultSSLContext()
 
@@ -258,7 +257,7 @@ class AsyncSandboxClient(Generic[T]):
                 except Exception as e:
                     logger.error(f"Failed to close sandbox connection: {e}")
                 else:
-                    if key not in self._failed_deletes:
+                    if sandbox._released:
                         self._active_connection_sandboxes.pop(key, None)
         await self.k8s_helper.close()
         self._default_ssl_context = _DefaultSSLContext()
@@ -429,7 +428,6 @@ class AsyncSandboxClient(Generic[T]):
         async with self._lock:
             previous = self._active_connection_sandboxes.get((namespace, claim_name))
             self._active_connection_sandboxes[(namespace, claim_name)] = sandbox
-            self._failed_deletes.discard((namespace, claim_name))
         if previous is not None:
             await previous.close_connection()
         return sandbox
@@ -501,10 +499,6 @@ class AsyncSandboxClient(Generic[T]):
         # Reuse the tracked handle only while it is active and still bound to
         # the claim's current Sandbox.
         if existing and existing.is_active and existing.sandbox_id == sandbox_id:
-            # The caller is using the claim again, so exit cleanup must not
-            # retry an earlier failed delete.
-            async with self._lock:
-                self._failed_deletes.discard(key)
             return existing
 
         # Close the inactive or stale handle. A failed close must not block its
@@ -539,7 +533,6 @@ class AsyncSandboxClient(Generic[T]):
             else:
                 self._active_connection_sandboxes[key] = new_handle
                 handle = new_handle
-            self._failed_deletes.discard(key)
         if handle is not new_handle:
             await new_handle.close_connection()
         return handle
@@ -557,8 +550,9 @@ class AsyncSandboxClient(Generic[T]):
     async def list_active_sandboxes(self) -> list[tuple[str, str]]:
         """Returns a list of ``(namespace, claim_name)`` tuples currently managed."""
         async with self._lock:
+            # A handle whose terminate() failed stays tracked so cleanup can retry it.
             for key, obj in list(self._active_connection_sandboxes.items()):
-                if not obj.is_active and key not in self._failed_deletes:
+                if not obj.is_active and obj._released:
                     self._active_connection_sandboxes.pop(key, None)
             return [
                 key
@@ -596,21 +590,12 @@ class AsyncSandboxClient(Generic[T]):
         async with self._lock:
             sandbox = self._active_connection_sandboxes.get(key)
         if sandbox:
-            try:
-                await sandbox.terminate()
-            except (Exception, asyncio.CancelledError):
-                async with self._lock:
-                    # A concurrent get_sandbox() may track a replacement handle
-                    # meanwhile; leave its state alone.
-                    if self._active_connection_sandboxes.get(key) is sandbox:
-                        self._failed_deletes.add(key)
-                raise
+            await sandbox.terminate()
             async with self._lock:
-                current = self._active_connection_sandboxes.get(key)
-                if current is sandbox:
+                # A concurrent get_sandbox() may track a replacement handle
+                # meanwhile; leave it tracked.
+                if self._active_connection_sandboxes.get(key) is sandbox:
                     del self._active_connection_sandboxes[key]
-                if current is None or current is sandbox:
-                    self._failed_deletes.discard(key)
         else:
             await self._delete_claim(claim_name, namespace)
 

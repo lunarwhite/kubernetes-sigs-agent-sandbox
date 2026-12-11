@@ -758,8 +758,9 @@ class TestSandboxClient(unittest.TestCase):
     def test_failed_delete_stays_tracked_for_atexit_retry(self):
         key = ("test-namespace", "test-claim")
         mock_sandbox = MagicMock()
-        # terminate() closes the connection before the claim delete fails.
+        # terminate() closes the connection and clears the released flag before the claim delete fails.
         mock_sandbox.is_active = False
+        mock_sandbox._released = False
         mock_sandbox.terminate.side_effect = [RuntimeError("apiserver 500"), None]
         self.client._active_connection_sandboxes[key] = mock_sandbox
 
@@ -769,57 +770,38 @@ class TestSandboxClient(unittest.TestCase):
         self.assertEqual(self.client.list_active_sandboxes(), [])
         self.assertIn(key, self.client._active_connection_sandboxes)
 
-        SandboxClient._delete_automatic_sandboxes(self.client._active_connection_sandboxes, self.client._explicit_claims, self.client._failed_deletes)
+        SandboxClient._delete_automatic_sandboxes(self.client._active_connection_sandboxes, self.client._explicit_claims)
 
         self.assertEqual(mock_sandbox.terminate.call_count, 2)
         self.assertNotIn(key, self.client._active_connection_sandboxes)
-        self.assertNotIn(key, self.client._failed_deletes)
-
-    def test_failed_delete_does_not_mark_replacement_handle(self):
-        key = ("ns", "claim")
-        old_sb = MagicMock()
-        new_sb = MagicMock()
-        self.client._active_connection_sandboxes[key] = old_sb
-
-        def replace_then_fail():
-            # A concurrent get_sandbox() tracks a new handle while terminate() runs.
-            self.client._active_connection_sandboxes[key] = new_sb
-            raise RuntimeError("apiserver 500")
-
-        old_sb.terminate.side_effect = replace_then_fail
-
-        with self.assertRaisesRegex(RuntimeError, "apiserver 500"):
-            self.client.delete_sandbox("claim", "ns")
-
-        self.assertNotIn(key, self.client._failed_deletes)
-        self.assertIs(self.client._active_connection_sandboxes[key], new_sb)
 
     def test_successful_delete_keeps_replacement_handle_tracked(self):
         key = ("ns", "claim")
         old_sb = MagicMock()
         new_sb = MagicMock()
         self.client._active_connection_sandboxes[key] = old_sb
-        self.client._failed_deletes.add(key)
         old_sb.terminate.side_effect = lambda: self.client._active_connection_sandboxes.__setitem__(key, new_sb)
 
         self.client.delete_sandbox("claim", "ns")
 
         self.assertIs(self.client._active_connection_sandboxes[key], new_sb)
-        self.assertIn(key, self.client._failed_deletes)
 
-    def test_get_sandbox_reusing_handle_clears_failed_delete(self):
-        key = ("test-namespace", "test-claim")
-        mock_sandbox = MagicMock()
-        mock_sandbox.is_active = True
-        mock_sandbox.sandbox_id = "resolved-id"
-        self.client._active_connection_sandboxes[key] = mock_sandbox
-        self.client._failed_deletes.add(key)
+    def test_failed_direct_terminate_stays_tracked_for_cleanup_retry(self):
+        self.client.sandbox_class = Sandbox
+        self.client.connection_config = SandboxDirectConnectionConfig(api_url="http://router:8080")
         self.mock_k8s_helper.resolve_sandbox_name.return_value = "resolved-id"
         self.mock_k8s_helper.get_sandbox.return_value = {"metadata": {}}
+        self.mock_k8s_helper.delete_sandbox_claim.side_effect = [RuntimeError("delete timed out"), None]
+        sandbox = self.client.get_sandbox("test-claim", "test-namespace")
 
-        self.assertIs(self.client.get_sandbox("test-claim", "test-namespace"), mock_sandbox)
+        with self.assertRaisesRegex(RuntimeError, "delete timed out"):
+            sandbox.terminate()
 
-        self.assertNotIn(key, self.client._failed_deletes)
+        self.assertEqual(self.client.list_active_sandboxes(), [])
+        self.client._exit_cleanup()
+
+        self.assertEqual(self.mock_k8s_helper.delete_sandbox_claim.call_count, 2)
+        self.assertEqual(self.client._active_connection_sandboxes, {})
 
 
     def test_get_sandbox_claim_warmpool_name_missing_warmpool_ref(self):

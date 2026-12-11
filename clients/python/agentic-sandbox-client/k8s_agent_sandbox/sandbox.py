@@ -100,6 +100,10 @@ class Sandbox:
         self._lifecycle_uid: str | None = None
         self._lifecycle_lock = Lock()
         self._is_closed = False
+        # close_connection() sets this and terminate() clears it. The client stops
+        # tracking a closed handle only when it is set, so a failed delete stays
+        # tracked and cleanup retries it.
+        self._released = False
         self._pod_name: str | None = None
         self._sandbox_name_hash: str | None = None
         
@@ -293,6 +297,7 @@ class Sandbox:
         """
         if self._is_closed:
             return
+        self._released = True
         # Invalidate the cached pod name: a suspend/resume can bind this
         # sandbox to a differently-named pod, and a stale name would make the
         # next reconnect port-forward to a pod that no longer exists.
@@ -331,6 +336,7 @@ class Sandbox:
         """
         # Close the client side connection and trace manager lifecycle
         self.close_connection()
+        self._released = False
 
         if not self.claim_name:
             # Already deleted (or never successfully created a claim).

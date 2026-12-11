@@ -353,31 +353,11 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("ns", "gen-1"), self.client._active_connection_sandboxes)
         self.assertNotIn(("ns", "gen-2"), self.client._active_connection_sandboxes)
 
-    async def test_failed_delete_does_not_mark_replacement_handle(self):
-        key = ("ns", "claim")
-        old_sb = MagicMock()
-        new_sb = MagicMock()
-        self.client._active_connection_sandboxes[key] = old_sb
-
-        async def replace_then_fail():
-            # A concurrent get_sandbox() tracks a new handle while terminate() runs.
-            self.client._active_connection_sandboxes[key] = new_sb
-            raise RuntimeError("apiserver 500")
-
-        old_sb.terminate = AsyncMock(side_effect=replace_then_fail)
-
-        with self.assertRaisesRegex(RuntimeError, "apiserver 500"):
-            await self.client.delete_sandbox("claim", "ns")
-
-        self.assertNotIn(key, self.client._failed_deletes)
-        self.assertIs(self.client._active_connection_sandboxes[key], new_sb)
-
     async def test_successful_delete_keeps_replacement_handle_tracked(self):
         key = ("ns", "claim")
         old_sb = MagicMock()
         new_sb = MagicMock()
         self.client._active_connection_sandboxes[key] = old_sb
-        self.client._failed_deletes.add(key)
 
         async def replace():
             self.client._active_connection_sandboxes[key] = new_sb
@@ -387,22 +367,27 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         await self.client.delete_sandbox("claim", "ns")
 
         self.assertIs(self.client._active_connection_sandboxes[key], new_sb)
-        self.assertIn(key, self.client._failed_deletes)
 
-    async def test_get_sandbox_reusing_handle_clears_failed_delete(self):
-        key = ("test-namespace", "test-claim")
-        mock_sandbox = MagicMock()
-        mock_sandbox.is_active = True
-        mock_sandbox.sandbox_id = "resolved-id"
-        self.client._active_connection_sandboxes[key] = mock_sandbox
-        self.client._failed_deletes.add(key)
+    async def test_failed_direct_terminate_stays_tracked_for_cleanup_retry(self):
+        self.client.sandbox_class = AsyncSandbox
         self.mock_k8s_helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
         self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(return_value="resolved-id")
         self.mock_k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
+        self.mock_k8s_helper.delete_sandbox_claim = AsyncMock(
+            side_effect=[RuntimeError("delete timed out"), None]
+        )
+        self.mock_k8s_helper.close = AsyncMock()
+        sandbox = await self.client.get_sandbox("test-claim", "test-namespace")
 
-        self.assertIs(await self.client.get_sandbox("test-claim", "test-namespace"), mock_sandbox)
+        with self.assertRaisesRegex(RuntimeError, "delete timed out"):
+            await sandbox.terminate()
 
-        self.assertNotIn(key, self.client._failed_deletes)
+        self.assertEqual(await self.client.list_active_sandboxes(), [])
+        async with self.client:
+            pass
+
+        self.assertEqual(self.mock_k8s_helper.delete_sandbox_claim.await_count, 2)
+        self.assertEqual(self.client._active_connection_sandboxes, {})
 
     async def test_aexit_preserves_failed_automatic_delete_for_atexit_retry(self):
         explicit_sb = MagicMock()
@@ -411,6 +396,8 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         gen1_sb.close_connection = AsyncMock()
         gen1_sb._close_for_atexit = MagicMock()
         gen1_sb.terminate = AsyncMock(side_effect=RuntimeError("delete failed"))
+        # terminate() clears the released flag before the claim delete fails.
+        gen1_sb._released = False
         gen2_sb = MagicMock()
         gen2_sb.close_connection = AsyncMock()
         gen2_sb.terminate = AsyncMock()

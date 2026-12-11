@@ -104,6 +104,10 @@ class AsyncSandbox:
         self._lifecycle_uid: str | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._is_closed = False
+        # close_connection() sets this and terminate() clears it. The client stops
+        # tracking a closed handle only when it is set, so a failed delete stays
+        # tracked and cleanup retries it.
+        self._released = False
         self._pod_name: str | None = None
         self._sandbox_name_hash: str | None = None
 
@@ -322,6 +326,7 @@ class AsyncSandbox:
         """
         if self._is_closed:
             return
+        self._released = True
 
         # Clear before awaiting close() so a failed or cancelled close cannot
         # leave a stale pod name for the next reconnect, matching Sandbox.
@@ -359,6 +364,7 @@ class AsyncSandbox:
         404 as success rather than raising.
         """
         await self.close_connection()
+        self._released = False
 
         if not self.claim_name:
             # Already deleted (or never successfully created a claim).
