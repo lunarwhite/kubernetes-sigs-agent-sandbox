@@ -79,10 +79,32 @@ func TestSignalAllSignalsRecordedChildren(t *testing.T) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	require.NoError(t, r.StartChild(cmd, cmd.Start))
 
-	r.SignalAll(syscall.SIGTERM)
+	require.Equal(t, []int{cmd.Process.Pid}, r.SignalAll(syscall.SIGTERM))
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, r.WaitChild(cmd), &exitErr)
 	require.Equal(t, syscall.SIGTERM, exitErr.Sys().(syscall.WaitStatus).Signal())
+}
+
+func TestRunningCoversRecordedChildrenAndTheirGroups(t *testing.T) {
+	r := NewProcessRegistry()
+	require.False(t, r.Running(nil))
+
+	leader := exec.Command("sh", "-c", "sleep 30 &")
+	leader.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, r.StartChild(leader, leader.Start))
+	pgid := leader.Process.Pid
+	t.Cleanup(func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) })
+	require.True(t, r.Running(nil))
+
+	require.NoError(t, r.WaitChild(leader))
+	require.False(t, r.Running(nil))
+	require.True(t, r.Running([]int{pgid}), "the background sleep is still in the group")
+
+	alone := exec.Command("true")
+	alone.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, r.StartChild(alone, alone.Start))
+	require.NoError(t, r.WaitChild(alone))
+	require.False(t, r.Running([]int{alone.Process.Pid}))
 }
 
 func TestExitCodeRoundTrip(t *testing.T) {
