@@ -240,12 +240,16 @@ func run(cfg *config, log logr.Logger) error {
 		}
 		return nil
 	})
+	// The reaper outlives gctx because ShutdownProcesses waits for signalled
+	// process groups to empty, and an unreaped orphan keeps its group alive.
+	reaperCtx, stopReaper := context.WithCancel(context.Background())
+	defer stopReaper()
 	if os.Getpid() == 1 {
 		if !processmanager.ProcChildrenAvailable() {
 			log.Info("orphaned processes will not be reaped: /proc/<pid>/task/<tid>/children is unavailable")
 		}
 		g.Go(func() error {
-			srv.RunReaper(gctx)
+			srv.RunReaper(reaperCtx)
 			return nil
 		})
 	}
@@ -264,6 +268,7 @@ func run(cfg *config, log logr.Logger) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
 		defer cancel()
 		srv.ShutdownProcesses(shutdownCtx)
+		stopReaper()
 		srv.ShutdownWatches()
 		// Shutdown is bounded by shutdownCtx; if it expires with connections
 		// still open, force-close them so shutdown-timeout is a hard bound,
