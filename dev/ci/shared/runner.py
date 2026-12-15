@@ -107,15 +107,27 @@ class TestRunner:
     def copy_artifacts(self):
         pass
 
+    def export_kind_logs(self):
+        """Saves the kind cluster's node, kubelet, and containerd logs to $ARTIFACTS.
+
+        Without them a failed job shows only the step that timed out, not why.
+        Export is best effort, so it never changes the job's exit code.
+        """
+        artifact_dir = os.getenv("ARTIFACTS")
+        if not artifact_dir:
+            return
+        subprocess.run(["kind", "export", "logs", os.path.join(artifact_dir, "kind"), "--name", self.name])
+
     def main(self):
         args = self.parser.parse_args()
         result = self.setup_cluster(args)
         if result.returncode != 0:
+            self.export_kind_logs()
             sys.exit(result.returncode)
-        
+
         result = self.run_tests(args)
         self.copy_artifacts()
-        if result:
-            sys.exit(result.returncode)
-        else:
-            sys.exit(0)
+        returncode = result.returncode if result else 0
+        if returncode != 0:
+            self.export_kind_logs()
+        sys.exit(returncode)
