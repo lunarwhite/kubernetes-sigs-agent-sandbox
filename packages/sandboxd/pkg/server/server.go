@@ -41,6 +41,9 @@ const (
 	// processShutdownGrace is how long child processes get to exit after
 	// SIGTERM before being SIGKILLed during daemon shutdown.
 	processShutdownGrace = 2 * time.Second
+	// processShutdownPollInterval is how often shutdown checks whether the
+	// signalled processes have exited during processShutdownGrace.
+	processShutdownPollInterval = 10 * time.Millisecond
 	// pipeDrainGrace bounds how long Start waits for the stdout/stderr pipe
 	// readers, or the PTY reader, to reach EOF after the child process has
 	// exited (a grandchild may still hold the write end or the PTY slave).
@@ -144,16 +147,26 @@ func (s *Server) SetReady(ready bool) {
 	s.restServer.SetReady(ready)
 }
 
-// ShutdownProcesses terminates every command sandboxd started: SIGTERM, a
-// grace period, then SIGKILL for stragglers. Ending them also ends their Start
-// streams and Execute calls, unblocking a subsequent grpc GracefulStop.
+// ShutdownProcesses terminates every command sandboxd started, together with
+// the other processes in its process group. It sends SIGTERM, waits until they
+// have all exited or the grace period ends, then SIGKILLs the commands still
+// running, with their process groups.
+// Ending them also ends their Start streams and Execute calls, unblocking a
+// subsequent grpc GracefulStop.
 func (s *Server) ShutdownProcesses(ctx context.Context) {
-	s.registry.SignalAll(syscall.SIGTERM)
+	groups := s.registry.SignalAll(syscall.SIGTERM)
 
-	select {
-	case <-time.After(processShutdownGrace):
-	case <-ctx.Done():
+	graceCtx, cancel := context.WithTimeout(ctx, processShutdownGrace)
+	defer cancel()
+	ticker := time.NewTicker(processShutdownPollInterval)
+	defer ticker.Stop()
+	for graceCtx.Err() == nil && s.registry.Running(groups) {
+		select {
+		case <-ticker.C:
+		case <-graceCtx.Done():
+		}
 	}
+
 	s.registry.SignalAll(syscall.SIGKILL)
 }
 

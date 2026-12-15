@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -149,8 +150,20 @@ func TestSandboxdIntegration(t *testing.T) {
 	srv.SetReady(true)
 }
 
+// TestShutdownProcessesWithoutChildrenReturnsPromptly verifies that shutdown
+// skips the grace period when there is no child to wait for.
+func TestShutdownProcessesWithoutChildrenReturnsPromptly(t *testing.T) {
+	srv, err := New(Options{RootDir: t.TempDir(), Log: logr.Discard()})
+	require.NoError(t, err)
+
+	start := time.Now()
+	srv.ShutdownProcesses(context.Background())
+	require.Less(t, time.Since(start), processShutdownGrace/2)
+}
+
 // TestShutdownProcessesTerminatesChildren verifies that daemon shutdown
-// SIGTERMs managed processes so their Start streams end.
+// SIGTERMs managed processes so their Start streams end, and returns as soon
+// as they exit instead of waiting out the grace period.
 func TestShutdownProcessesTerminatesChildren(t *testing.T) {
 	root := t.TempDir()
 	srv, err := New(Options{RootDir: root, MetadataEnvPrefix: "SANDBOX_", Log: logr.Discard()})
@@ -180,7 +193,9 @@ func TestShutdownProcessesTerminatesChildren(t *testing.T) {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
+	start := time.Now()
 	srv.ShutdownProcesses(shutdownCtx)
+	require.Less(t, time.Since(start), processShutdownGrace/2)
 
 	// The sleeper was signalled: the stream must end with a non-zero exit.
 	sawExit := false
@@ -232,6 +247,73 @@ func TestShutdownProcessesTerminatesExecute(t *testing.T) {
 	require.NoError(t, execErr)
 	require.Equal(t, int32(7), resp.GetExitCode())
 	require.Equal(t, "terminated\n", string(resp.GetStdout()))
+}
+
+// TestShutdownProcessesWaitsForGroupMembers verifies that shutdown waits for a
+// process in a child's group to finish its SIGTERM handler after the child has
+// exited, even when that process holds none of the child's output pipes.
+func TestShutdownProcessesWaitsForGroupMembers(t *testing.T) {
+	skipIfGVisor(t)
+	root := t.TempDir()
+	srv, err := New(Options{RootDir: root, Log: logr.Discard()})
+	require.NoError(t, err)
+	client := newAuthGRPCClient(t, srv)
+
+	started := filepath.Join(root, "started")
+	member := `sh -c 'trap "sleep 1; touch cleaned; exit 0" TERM; touch started; while :; do sleep 0.05; done'`
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = client.Execute(testCtx(t), &processv1.ExecuteRequest{
+			Config: &processv1.ProcessConfig{Command: []string{"sh", "-c", member + " >/dev/null 2>&1 & wait"}},
+		})
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	}, 10*time.Second, 20*time.Millisecond)
+
+	srv.ShutdownProcesses(context.Background())
+	require.FileExists(t, filepath.Join(root, "cleaned"))
+	<-done
+}
+
+// TestShutdownProcessesKillsChildIgnoringSIGTERM verifies that a child that
+// survives SIGTERM keeps shutdown waiting until the deadline and is then
+// SIGKILLed. The shutdown context stands in for processShutdownGrace to keep
+// the test fast.
+func TestShutdownProcessesKillsChildIgnoringSIGTERM(t *testing.T) {
+	skipIfGVisor(t)
+	root := t.TempDir()
+	srv, err := New(Options{RootDir: root, Log: logr.Discard()})
+	require.NoError(t, err)
+	client := newAuthGRPCClient(t, srv)
+
+	started := filepath.Join(root, "started")
+	var resp *processv1.ExecuteResponse
+	var execErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, execErr = client.Execute(testCtx(t), &processv1.ExecuteRequest{
+			Config: &processv1.ProcessConfig{Command: []string{"sh", "-c", "trap '' TERM; touch started; sleep 300"}},
+		})
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	}, 10*time.Second, 20*time.Millisecond)
+
+	const deadline = 300 * time.Millisecond
+	start := time.Now()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	srv.ShutdownProcesses(shutdownCtx)
+	require.GreaterOrEqual(t, time.Since(start), deadline)
+
+	<-done
+	require.NoError(t, execErr)
+	require.Equal(t, int32(128+syscall.SIGKILL), resp.GetExitCode())
 }
 
 func TestNewServerEmptyRootDirError(t *testing.T) {

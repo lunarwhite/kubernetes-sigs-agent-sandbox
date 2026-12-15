@@ -317,7 +317,7 @@ Complete, runnable manifests for both (plus an end-to-end SDK client) live in
 | `--rest-port` | `8080` | Port for the REST API. |
 | `--root-dir` | `/workspace` | Sandbox root confining all file operations and working directories. Created if missing. |
 | `--metadata-env-prefix` | `SANDBOX_` | Env var prefix exposed on `/v1/metadata`. |
-| `--shutdown-timeout` | `10s` | Maximum time for graceful shutdown. Child processes, including in-flight `Execute` commands, get SIGTERM at shutdown and SIGKILL after 2s or this timeout, whichever is shorter. |
+| `--shutdown-timeout` | `10s` | Maximum time for graceful shutdown. Child processes, including in-flight `Execute` commands, and the other processes in their process groups get SIGTERM at shutdown. sandboxd waits up to 2s or this timeout, whichever is shorter, for them to exit, then SIGKILLs the commands still running. |
 | `--http-idle-timeout` | `60s` | Close idle HTTP keep-alive connections after this duration. |
 | `--stream-chunk-size` | `4096` | Buffer size in bytes for streaming process stdout/stderr chunks. |
 | `--execute-default-time-limit` | `0` | Default unary execution time limit, as a Go duration such as `2s`. Zero leaves it unset. |
@@ -553,7 +553,8 @@ The Python gRPC path requires the `grpc` extra: `pip install "k8s-agent-sandbox[
   Never inject orchestrator credentials, Kubernetes API tokens, or cloud IAM
   keys into the sandbox environment.
 - **Process hygiene:** children run in their own process groups; daemon
-  shutdown SIGTERMs them, waits a grace period, then SIGKILLs stragglers.
+  shutdown SIGTERMs them, waits up to a grace period for them to exit, then
+  SIGKILLs stragglers.
 
 ## Client authentication
 
