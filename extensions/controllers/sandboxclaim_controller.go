@@ -602,7 +602,7 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 	}
 	if sandbox != nil {
 		logger.V(4).Info("Fast path: sandbox found or adopted, propagating metadata", "claim", claim.Name)
-		template, templateErr := r.getTemplate(ctx, claim)
+		template, templateErr := r.getSandboxTemplate(ctx, claim, sandbox)
 		if templateErr != nil {
 			// Without the template, the controller can't tell template keys from claim keys,
 			// so it can't check the No-Overrides rule or remove a key the claim dropped.
@@ -622,7 +622,12 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 			if mergedMeta.Labels == nil {
 				mergedMeta.Labels = make(map[string]string)
 			}
-			templateHash := SandboxTemplateRefHash(template.Name)
+			// The template ref hash label selects the Sandbox's NetworkPolicy, so keep an
+			// existing one even when template is the pool's current one.
+			templateHash := sandbox.Labels[sandboxTemplateRefHash]
+			if templateHash == "" {
+				templateHash = SandboxTemplateRefHash(template.Name)
+			}
 			mergedMeta.Labels[extensionsv1beta1.SandboxIDLabel] = string(claim.UID)
 			mergedMeta.Labels[sandboxTemplateRefHash] = templateHash
 			// Sync the created-by label to the Pod template. If the claim does not have it,
@@ -1221,19 +1226,10 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 	var pendingNetworkCandidates int
 
 	// Lazily resolve, at most once, whether the claim's warm pool uses the Recreate strategy and,
-	// if so, the blueprint hash a current sandbox must carry. The strategy lives on the
-	// SandboxWarmPool spec (not on the pooled Sandboxes), so we read it directly from the pool the
-	// claim references. Under Recreate the pool must only serve sandboxes reflecting the current
-	// template; during an in-place template update stale sandboxes are still being deleted, so a
-	// candidate whose blueprint hash no longer matches must be rejected (issue #764). We compute
-	// the same blueprint hash the pool's staleness check uses (SandboxTemplateHashLabel) so both
-	// sides agree on what "stale under Recreate" means. We also keep the resolved SandboxTemplate so
-	// that, on a hash-label mismatch, we can fall back to the same semantic blueprint comparison the
-	// pool controller uses (see isSandboxStale): a candidate whose hash label is missing or differs
-	// but whose blueprint is semantically identical to the template is kept (not deleted/recreated)
-	// by the pool, so the claim must treat it as fresh too — otherwise a Recreate pool full of
-	// pre-label sandboxes becomes permanently unadoptable after a controller upgrade. OnReplenish
-	// deliberately keeps adopting stale sandboxes, so it never pays the SandboxTemplate lookup below.
+	// if so, the template and blueprint hash that isSandboxStale needs. Under Recreate the pool
+	// deletes stale sandboxes, so the claim must skip exactly the candidates the pool deletes.
+	// OnReplenish deliberately keeps adopting stale sandboxes, so it never pays the lookup below.
+	vettedHashes := make(map[string]bool)
 	var expectedBlueprintHash string
 	var expectedTemplate *extensionsv1beta1.SandboxTemplate
 	var isRecreate bool
@@ -1374,16 +1370,9 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 			skipped = append(skipped, adoptedKey)
 			continue
 		}
-		// Under Recreate, mirror the pool controller's isSandboxStale semantics: a hash-label match
-		// means fresh, but a missing/mismatched hash label falls back to the same semantic blueprint
-		// comparison rather than being treated as stale outright. Only drop the candidate when the
-		// blueprint also differs semantically. Dropping without requeue is safe there because such a
-		// candidate is genuinely stale, so the pool controller is deleting it and will enqueue a
-		// fresh replacement via the Sandbox watch. Conversely, a semantically-identical candidate is
-		// kept by the pool, so we must adopt it here instead of cold-starting against a "full" pool.
-		if recreate &&
-			adopted.Labels[v1beta1.SandboxTemplateHashLabel] != expectedHash &&
-			!compareSandboxBlueprint(expectedTemplate, &adopted.Spec.SandboxBlueprint) {
+		// Dropping a stale candidate without requeue is safe, because the pool controller deletes
+		// it and enqueues a fresh replacement through the Sandbox watch.
+		if recreate && isSandboxStale(ctx, adopted, expectedTemplate, expectedHash, vettedHashes) {
 			logger.V(1).Info("Skipping stale candidate under Recreate strategy", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name)
 			continue
 		}
@@ -1527,14 +1516,14 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 }
 
 // validateAdoptionMetadata checks the merge before recording an assignment.
-// Use the current template, since a warm candidate may predate a template edit.
+// Use the candidate's current template, since a candidate may predate a template edit.
 func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, candidate *v1beta1.Sandbox) error {
 	additional := &claim.Spec.AdditionalPodMetadata
 	if len(additional.Labels) == 0 && len(additional.Annotations) == 0 {
 		return nil
 	}
 
-	template, err := r.getTemplate(ctx, claim)
+	template, err := r.getSandboxTemplate(ctx, claim, candidate)
 	if err != nil {
 		// completeAdoption handles the fallback when the template is unavailable.
 		return nil
@@ -1594,7 +1583,7 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	adopted.Spec.PodTemplate.ObjectMeta.Labels = ensureClaimIdentityLabels(adopted.Spec.PodTemplate.ObjectMeta.Labels, claim)
 
 	// Resolve the template hash and metadata used by reconcileActive.
-	template, templateErr := r.getTemplate(ctx, claim)
+	template, templateErr := r.getSandboxTemplate(ctx, claim, adopted)
 	if templateHash == "" && template != nil {
 		templateHash = SandboxTemplateRefHash(template.Name)
 	} else if templateHash == "" && templateErr != nil {
@@ -2604,20 +2593,31 @@ func (r *SandboxClaimReconciler) getTemplate(ctx context.Context, claim *extensi
 }
 
 func (r *SandboxClaimReconciler) getTemplateForWarmPool(ctx context.Context, namespace string, warmPool *extensionsv1beta1.SandboxWarmPool) (*extensionsv1beta1.SandboxTemplate, error) {
-	template := &extensionsv1beta1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: namespace,
-			Name:      warmPool.Spec.TemplateRef.Name,
-		},
-	}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(template), template); err != nil {
+	return r.getTemplateByName(ctx, namespace, warmPool.Spec.TemplateRef.Name)
+}
+
+func (r *SandboxClaimReconciler) getTemplateByName(ctx context.Context, namespace, name string) (*extensionsv1beta1.SandboxTemplate, error) {
+	template := &extensionsv1beta1.SandboxTemplate{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, template); err != nil {
 		if k8errors.IsNotFound(err) {
-			return nil, fmt.Errorf(`SandboxTemplate %q not found: %w`, warmPool.Spec.TemplateRef.Name, ErrTemplateNotFound)
+			return nil, fmt.Errorf(`SandboxTemplate %q not found: %w`, name, ErrTemplateNotFound)
 		}
-		return nil, fmt.Errorf("failed to get sandbox template %q: %w", warmPool.Spec.TemplateRef.Name, err)
+		return nil, fmt.Errorf("failed to get sandbox template %q: %w", name, err)
 	}
 
 	return template, nil
+}
+
+// getSandboxTemplate returns the SandboxTemplate the Sandbox was created from,
+// or the warm pool's current template if the Sandbox doesn't name one that
+// matches its template ref hash label.
+func (r *SandboxClaimReconciler) getSandboxTemplate(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, sandbox *v1beta1.Sandbox) (*extensionsv1beta1.SandboxTemplate, error) {
+	name := sandbox.Annotations[v1beta1.SandboxTemplateRefAnnotation]
+	hash := sandbox.Labels[sandboxTemplateRefHash]
+	if name == "" || (hash != "" && SandboxTemplateRefHash(name) != hash) {
+		return r.getTemplate(ctx, claim)
+	}
+	return r.getTemplateByName(ctx, claim.Namespace, name)
 }
 
 // resolveTemplateName safely extracts the SandboxTemplate name from the Sandbox annotations.
@@ -2689,12 +2689,9 @@ func (r *SandboxClaimReconciler) getTimingPredicate() predicate.Funcs {
 // Claims that are already bound to a sandbox (status.sandboxStatus.name set) are
 // skipped: pool events exist to wake claims that are still WAITING on the pool
 // (binding/adoption), and a bound claim's reconciliation is driven by its own
-// events and by the Owns(&Sandbox{}) watch. Note the bound path does still read
-// the pool/template on reconcile (reconcileActive fetches them for metadata and
-// NetworkPolicy reconciliation) — the deliberate trade-off here is that pool or
-// template spec changes no longer proactively re-enqueue every bound claim;
-// bound claims pick such changes up on their next reconcile from any other
-// trigger. If the bound sandbox is later deleted, the sandbox delete event
+// events and by the Owns(&Sandbox{}) watch, and it picks up template edits on its
+// next reconcile from any other trigger.
+// If the bound sandbox is later deleted, the sandbox delete event
 // (Owns watch) re-reconciles the claim and clears status.sandboxStatus.name,
 // after which the claim receives pool events again.
 // Claims being deleted are likewise skipped since Reconcile returns immediately

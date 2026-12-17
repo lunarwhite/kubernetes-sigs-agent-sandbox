@@ -56,7 +56,8 @@ type SandboxWarmPoolSpec struct {
 	// (annotations or labels) do not make a sandbox stale and never trigger replacement.
 	// It applies only to sandboxes still owned by the pool (i.e. unclaimed). Once a sandbox
 	// is claimed by a SandboxClaim, ownership transfers to the claim and the pool no longer
-	// manages or replaces it.
+	// manages or replaces it. A claimed sandbox keeps the NetworkPolicy of the template it was
+	// created from.
 	// Defaults to OnReplenish.
 	// +optional
 	UpdateStrategy *SandboxWarmPoolUpdateStrategy `json:"updateStrategy,omitempty"`

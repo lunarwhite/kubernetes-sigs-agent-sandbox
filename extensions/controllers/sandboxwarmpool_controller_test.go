@@ -1999,7 +1999,6 @@ func TestIsSandboxStale_OrphanedSandboxVetting(t *testing.T) {
 	poolNamespace := "default"
 	templateName := "test-template"
 	ctx := context.Background()
-	scheme := newTestScheme()
 
 	template := &extensionsv1beta1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2020,7 +2019,6 @@ func TestIsSandboxStale_OrphanedSandboxVetting(t *testing.T) {
 	require.NoError(t, err)
 	templateRefHash := SandboxTemplateRefHash(template.Name)
 
-	r := &SandboxWarmPoolReconciler{Scheme: scheme}
 	vettedHashes := make(map[string]bool)
 
 	// Case 1: Orphaned sandbox with matching hash label but modified PodSpec (Spoofed).
@@ -2041,7 +2039,7 @@ func TestIsSandboxStale_OrphanedSandboxVetting(t *testing.T) {
 		Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{Spec: *spoofedSpec}}},
 	}
 
-	isStaleSpoofed := r.isSandboxStale(ctx, spoofedOrphan, template, currentSandboxBlueprintHash, vettedHashes)
+	isStaleSpoofed := isSandboxStale(ctx, spoofedOrphan, template, currentSandboxBlueprintHash, vettedHashes)
 	require.True(t, isStaleSpoofed, "Orphaned sandbox with spoofed hash but modified PodSpec should be stale")
 
 	// Case 2: Orphaned sandbox with matching hash label and genuine/fully vetted PodSpec.
@@ -2062,7 +2060,7 @@ func TestIsSandboxStale_OrphanedSandboxVetting(t *testing.T) {
 		Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{Spec: *genuineSpec}}},
 	}
 
-	isStaleGenuine := r.isSandboxStale(ctx, genuineOrphan, template, currentSandboxBlueprintHash, vettedHashes)
+	isStaleGenuine := isSandboxStale(ctx, genuineOrphan, template, currentSandboxBlueprintHash, vettedHashes)
 	require.False(t, isStaleGenuine, "Orphaned sandbox with genuine fully vetted PodSpec should be fresh")
 }
 

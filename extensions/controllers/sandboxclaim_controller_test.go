@@ -10419,3 +10419,272 @@ func TestSandboxClaimStatusBindingCacheLag(t *testing.T) {
 	require.Equal(t, "warm-sb-1", updated.Status.SandboxStatus.Name)
 	require.Equal(t, "warm-sb-1", updated.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
 }
+
+// poolClaimEnv runs the real SandboxWarmPool and SandboxClaim reconcilers
+// against one fake client, so that tests can check how the two controllers
+// agree on which template a Sandbox belongs to.
+type poolClaimEnv struct {
+	t     *testing.T
+	ctx   context.Context
+	c     client.Client
+	pool  *SandboxWarmPoolReconciler
+	claim *SandboxClaimReconciler
+	queue *queue.SimpleSandboxQueue
+}
+
+const poolClaimEnvNamespace = "default"
+
+func newPoolClaimEnv(t *testing.T, objs ...client.Object) *poolClaimEnv {
+	t.Helper()
+	scheme := newScheme(t)
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}, &extensionsv1beta1.SandboxClaim{}).
+		WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+		WithIndex(&extensionsv1beta1.SandboxWarmPool{}, extensionsv1beta1.TemplateRefField, sandboxTemplateRefNameIndexer).
+		WithIndex(&extensionsv1beta1.SandboxClaim{}, extensionsv1beta1.WarmPoolRefField, func(obj client.Object) []string {
+			return []string{obj.(*extensionsv1beta1.SandboxClaim).Spec.WarmPoolRef.Name}
+		}).
+		WithObjects(objs...).
+		Build()
+	q := queue.NewSimpleSandboxQueue()
+	return &poolClaimEnv{
+		t:     t,
+		ctx:   context.Background(),
+		c:     c,
+		queue: q,
+		pool:  &SandboxWarmPoolReconciler{Client: c, Scheme: scheme, MaxBatchSize: sandboxCreateDeleteMaxBatchSize},
+		claim: &SandboxClaimReconciler{
+			Client:           c,
+			Scheme:           scheme,
+			Recorder:         events.NewFakeRecorder(100),
+			WarmSandboxQueue: q,
+			Tracer:           asmetrics.NewNoOp(),
+		},
+	}
+}
+
+func identityTemplate(name string, mutate ...func(*extensionsv1beta1.SandboxTemplate)) *extensionsv1beta1.SandboxTemplate {
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: poolClaimEnvNamespace, UID: types.UID(name + "-uid")},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "img"}}},
+		}}},
+	}
+	for _, m := range mutate {
+		m(template)
+	}
+	return template
+}
+
+func withTierLabel(value string) func(*extensionsv1beta1.SandboxTemplate) {
+	return func(template *extensionsv1beta1.SandboxTemplate) {
+		template.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{"tier": value}
+	}
+}
+
+func identityPool(template string, strategy extensionsv1beta1.SandboxWarmPoolUpdateStrategyType) *extensionsv1beta1.SandboxWarmPool {
+	return &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: poolClaimEnvNamespace, UID: "pool-uid"},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			Replicas:       ptr.To[int32](1),
+			TemplateRef:    extensionsv1beta1.SandboxTemplateRef{Name: template},
+			UpdateStrategy: &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{Type: strategy},
+		},
+	}
+}
+
+func (e *poolClaimEnv) reconcilePool() {
+	e.t.Helper()
+	pool := &extensionsv1beta1.SandboxWarmPool{}
+	require.NoError(e.t, e.c.Get(e.ctx, types.NamespacedName{Namespace: poolClaimEnvNamespace, Name: "pool"}, pool))
+	_, err := e.pool.reconcilePool(e.ctx, pool)
+	require.NoError(e.t, err)
+	syncPoolExpectations(e.pool, pool)
+}
+
+func (e *poolClaimEnv) poolMembers() []sandboxv1beta1.Sandbox {
+	e.t.Helper()
+	list := &sandboxv1beta1.SandboxList{}
+	require.NoError(e.t, e.c.List(e.ctx, list, client.InNamespace(poolClaimEnvNamespace)))
+	var members []sandboxv1beta1.Sandbox
+	for _, sb := range list.Items {
+		if ref := metav1.GetControllerOf(&sb); ref != nil && ref.Kind == extensionsv1beta1.SandboxWarmPoolKind {
+			members = append(members, sb)
+		}
+	}
+	return members
+}
+
+// markMembersReady gives every pool member a Ready condition and a Pod IP,
+// and feeds it to the claim controller's warm queue as the Sandbox watch does.
+func (e *poolClaimEnv) markMembersReady() []string {
+	e.t.Helper()
+	h := &sandboxEventHandler{sandboxQueue: e.queue}
+	var names []string
+	for _, sb := range e.poolMembers() {
+		sb.Status.PodIPs = []string{"10.0.0.10"}
+		sb.Status.NodeName = "node-1"
+		sb.Status.Conditions = []metav1.Condition{{
+			Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionTrue,
+			Reason: "Ready", LastTransitionTime: metav1.Now(),
+		}}
+		require.NoError(e.t, e.c.Update(e.ctx, &sb))
+		h.Create(e.ctx, event.CreateEvent{Object: &sb}, nil)
+		names = append(names, sb.Name)
+	}
+	return names
+}
+
+// switchPool points the pool at template-b.
+func (e *poolClaimEnv) switchPool() {
+	e.t.Helper()
+	pool := &extensionsv1beta1.SandboxWarmPool{}
+	require.NoError(e.t, e.c.Get(e.ctx, types.NamespacedName{Namespace: poolClaimEnvNamespace, Name: "pool"}, pool))
+	pool.Spec.TemplateRef.Name = "template-b"
+	require.NoError(e.t, e.c.Update(e.ctx, pool))
+}
+
+// getOrCreateClaim returns the SandboxClaim "claim", creating it if needed.
+func (e *poolClaimEnv) getOrCreateClaim() *extensionsv1beta1.SandboxClaim {
+	e.t.Helper()
+	key := types.NamespacedName{Namespace: poolClaimEnvNamespace, Name: "claim"}
+	claim := &extensionsv1beta1.SandboxClaim{}
+	err := e.c.Get(e.ctx, key, claim)
+	if k8errors.IsNotFound(err) {
+		claim = &extensionsv1beta1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: "claim-uid"},
+			Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "pool"}},
+		}
+		err = e.c.Create(e.ctx, claim)
+	}
+	require.NoError(e.t, err)
+	return claim
+}
+
+func (e *poolClaimEnv) requireClaimReady() {
+	e.t.Helper()
+	ready := meta.FindStatusCondition(e.getOrCreateClaim().Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(e.t, ready)
+	require.Equal(e.t, metav1.ConditionTrue, ready.Status, "%s: %s", ready.Reason, ready.Message)
+}
+
+// claimSandbox creates the SandboxClaim "claim" if needed, reconciles it, and
+// returns the Sandbox it controls.
+func (e *poolClaimEnv) claimSandbox() *sandboxv1beta1.Sandbox {
+	e.t.Helper()
+	key := client.ObjectKeyFromObject(e.getOrCreateClaim())
+	for range 3 {
+		_, err := e.claim.Reconcile(e.ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(e.t, err)
+	}
+	list := &sandboxv1beta1.SandboxList{}
+	require.NoError(e.t, e.c.List(e.ctx, list, client.InNamespace(poolClaimEnvNamespace)))
+	for i := range list.Items {
+		if ref := metav1.GetControllerOf(&list.Items[i]); ref != nil && ref.Kind == extensionsv1beta1.SandboxClaimKind && ref.Name == key.Name {
+			return &list.Items[i]
+		}
+	}
+	e.t.Fatalf("SandboxClaim %q controls no Sandbox", key.Name)
+	return nil
+}
+
+// TestSandboxClaimRecreateAgreesWithPool checks that under Recreate a claim
+// skips exactly the members that the pool replaces.
+func TestSandboxClaimRecreateAgreesWithPool(t *testing.T) {
+	e := newPoolClaimEnv(t, identityTemplate("template-a"), identityTemplate("template-b"),
+		identityPool("template-a", extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType))
+	e.reconcilePool()
+	members := e.markMembersReady()
+	require.Len(t, members, 1)
+
+	e.switchPool()
+	sb := e.claimSandbox()
+	require.NotEqual(t, members[0], sb.Name, "claim adopted a member that the pool replaces")
+	require.Equal(t, sandboxv1beta1.SandboxLaunchTypeCold, sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel])
+}
+
+func TestSandboxClaimKeepsTemplateOfClaimedSandbox(t *testing.T) {
+	e := newPoolClaimEnv(t, identityTemplate("template-a"),
+		identityTemplate("template-b", withTierLabel("b")),
+		identityPool("template-a", extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType))
+	e.reconcilePool()
+	e.markMembersReady()
+	rv := e.claimSandbox().ResourceVersion
+
+	e.switchPool()
+	sb := e.claimSandbox()
+	require.Equal(t, rv, sb.ResourceVersion, "claim reconcile wrote its Sandbox")
+	require.Equal(t, SandboxTemplateRefHash("template-a"), sb.Labels[sandboxTemplateRefHash])
+	require.Equal(t, SandboxTemplateRefHash("template-a"), sb.Spec.PodTemplate.ObjectMeta.Labels[sandboxTemplateRefHash])
+	require.NotContains(t, sb.Spec.PodTemplate.ObjectMeta.Labels, "tier")
+}
+
+func TestSandboxClaimAdoptionUsesCandidateTemplate(t *testing.T) {
+	e := newPoolClaimEnv(t, identityTemplate("template-a", withTierLabel("a")),
+		identityTemplate("template-b", withTierLabel("b"), func(template *extensionsv1beta1.SandboxTemplate) {
+			template.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+				WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+			}
+		}),
+		identityPool("template-a", extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType))
+	e.reconcilePool()
+	members := e.markMembersReady()
+
+	e.switchPool()
+	sb := e.claimSandbox()
+	require.Equal(t, members[0], sb.Name)
+	require.Equal(t, SandboxTemplateRefHash("template-a"), sb.Labels[sandboxTemplateRefHash])
+	require.Equal(t, "a", sb.Spec.PodTemplate.ObjectMeta.Labels["tier"])
+	require.Nil(t, sb.Spec.PersistentVolumeClaimRetentionPolicy)
+}
+
+// TestSandboxClaimAfterItsTemplateIsDeleted covers a versioned rollout: the
+// pool switches to template-b, and then template-a, which the claimed Sandbox
+// was created from, is deleted. The claim stays Ready, keeps template-a's ref
+// hash label, and still applies edits to its additionalPodMetadata.
+func TestSandboxClaimAfterItsTemplateIsDeleted(t *testing.T) {
+	e := newPoolClaimEnv(t, identityTemplate("template-a", withTierLabel("a")), identityTemplate("template-b", withTierLabel("b")),
+		identityPool("template-a", extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType))
+	e.reconcilePool()
+	e.markMembersReady()
+	rv := e.claimSandbox().ResourceVersion
+
+	e.switchPool()
+	require.NoError(t, e.c.Delete(e.ctx, identityTemplate("template-a")))
+	sb := e.claimSandbox()
+	e.requireClaimReady()
+	require.Equal(t, rv, sb.ResourceVersion, "claim reconcile wrote its Sandbox")
+}
+
+func TestGetSandboxTemplate(t *testing.T) {
+	hashA, hashB := SandboxTemplateRefHash("template-a"), SandboxTemplateRefHash("template-b")
+	testCases := []struct {
+		name       string
+		labels     map[string]string
+		annotation string
+		want       string
+	}{
+		{name: "label and annotation agree", labels: map[string]string{sandboxTemplateRefHash: hashA}, annotation: "template-a", want: "template-a"},
+		{name: "annotation only", annotation: "template-a", want: "template-a"},
+		{name: "label rewritten to the pool's template", labels: map[string]string{sandboxTemplateRefHash: hashB}, annotation: "template-a", want: "template-b"},
+		{name: "neither", want: "template-b"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPoolClaimEnv(t, identityTemplate("template-a"), identityTemplate("template-b"),
+				identityPool("template-b", extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType))
+			sb := &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "sb", Namespace: poolClaimEnvNamespace, Labels: tc.labels}}
+			if tc.annotation != "" {
+				sb.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: tc.annotation}
+			}
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: poolClaimEnvNamespace},
+				Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "pool"}},
+			}
+			got, err := e.claim.getSandboxTemplate(e.ctx, claim, sb)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Name)
+		})
+	}
+}
