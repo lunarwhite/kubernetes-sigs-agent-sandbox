@@ -196,6 +196,14 @@ kubectl delete -f https://github.com/kubernetes-sigs/agent-sandbox/releases/down
 kubectl delete -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/sandbox.yaml
 ```
 
+Uninstalling leaves behind the NetworkPolicies that the controller created for SandboxTemplates. Once the sandboxes are gone, delete them:
+
+```sh
+kubectl get networkpolicy -A -l agents.x-k8s.io/sandbox-template-ref-hash -o json \
+  | jq -r '.items[] | select(.metadata.annotations["agents.x-k8s.io/sandbox-template-ref"]) | "-n \(.metadata.namespace) \(.metadata.name)"' \
+  | xargs -r -L1 kubectl delete networkpolicy
+```
+
 For Helm-based installations, see the [Helm chart README](helm/README.md#uninstallation).
 
 ## Configuration & Performance Tuning

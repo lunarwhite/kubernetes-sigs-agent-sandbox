@@ -69,6 +69,14 @@ helm uninstall agent-sandbox --namespace agent-sandbox-system
 >
 > Warning: This will delete **all** `Sandbox`, `SandboxWarmPool`, `SandboxTemplate`, and `SandboxClaim` objects across all namespaces.
 
+Uninstalling leaves behind the NetworkPolicies that the controller created for SandboxTemplates. Once the sandboxes are gone, delete them:
+
+```bash
+kubectl get networkpolicy -A -l agents.x-k8s.io/sandbox-template-ref-hash -o json \
+  | jq -r '.items[] | select(.metadata.annotations["agents.x-k8s.io/sandbox-template-ref"]) | "-n \(.metadata.namespace) \(.metadata.name)"' \
+  | xargs -r -L1 kubectl delete networkpolicy
+```
+
 ## Configuration
 
 The following table lists the configurable parameters and their defaults. For flag details and recommended profiles at high scale, see [`docs/configuration.md`](../docs/configuration.md) and [`docs/performance-tuning.md`](../docs/performance-tuning.md).
