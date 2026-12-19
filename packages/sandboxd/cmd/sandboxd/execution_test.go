@@ -62,7 +62,10 @@ func policyDaemonCommand(t *testing.T, args ...string) (*exec.Cmd, *bytes.Buffer
 	return cmd, logs
 }
 
-func TestSandboxdExecutionPolicyFlags(t *testing.T) {
+// startPolicyDaemon runs main with args in a child process and returns a
+// client that can receive both streams at the built-in 4 MiB output cap.
+func startPolicyDaemon(t *testing.T, args ...string) processv1.ProcessServiceClient {
+	t.Helper()
 	grpcReservation, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer grpcReservation.Close()
@@ -71,13 +74,10 @@ func TestSandboxdExecutionPolicyFlags(t *testing.T) {
 	defer restReservation.Close()
 	grpcPort := grpcReservation.Addr().(*net.TCPAddr).Port
 	restPort := restReservation.Addr().(*net.TCPAddr).Port
-	cmd, logs := policyDaemonCommand(t,
-		"--listen-host=127.0.0.1", "--grpc-port="+strconv.Itoa(grpcPort), "--rest-port="+strconv.Itoa(restPort),
-		"--root-dir="+t.TempDir(), "--shutdown-timeout=3s",
-		"--execute-default-time-limit=200ms", "--execute-max-time-limit=1s",
-		"--execute-default-stdout-limit-bytes=3", "--execute-max-stdout-limit-bytes=8",
-		"--execute-default-stderr-limit-bytes=2", "--execute-max-stderr-limit-bytes=8",
-	)
+	cmd, logs := policyDaemonCommand(t, append([]string{
+		"--listen-host=127.0.0.1", "--grpc-port=" + strconv.Itoa(grpcPort), "--rest-port=" + strconv.Itoa(restPort),
+		"--root-dir=" + t.TempDir(), "--shutdown-timeout=3s",
+	}, args...)...)
 	require.NoError(t, grpcReservation.Close())
 	require.NoError(t, restReservation.Close())
 	require.NoError(t, cmd.Start())
@@ -109,10 +109,20 @@ func TestSandboxdExecutionPolicyFlags(t *testing.T) {
 		_ = resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
 	}, 10*time.Second, 20*time.Millisecond)
-	conn, err := grpc.NewClient("127.0.0.1:"+strconv.Itoa(grpcPort), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("127.0.0.1:"+strconv.Itoa(grpcPort),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20)))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	client := processv1.NewProcessServiceClient(conn)
+	return processv1.NewProcessServiceClient(conn)
+}
+
+func TestSandboxdExecutionPolicyFlags(t *testing.T) {
+	client := startPolicyDaemon(t,
+		"--execute-default-time-limit=200ms", "--execute-max-time-limit=1s",
+		"--execute-default-stdout-limit-bytes=3", "--execute-max-stdout-limit-bytes=8",
+		"--execute-default-stderr-limit-bytes=2", "--execute-max-stderr-limit-bytes=8",
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	config := &processv1.ProcessConfig{Command: []string{"sh", "-c", "printf abcdef; printf XYZ >&2"}}
@@ -147,6 +157,22 @@ func TestSandboxdExecutionPolicyFlags(t *testing.T) {
 	resp, err = client.ExecuteWithLimits(ctx, &processv1.ExecuteWithLimitsRequest{Config: &processv1.ProcessConfig{Command: []string{"sh", "-c", "test ! -e should-not-exist"}}})
 	require.NoError(t, err)
 	require.Zero(t, resp.GetExitCode())
+}
+
+func TestSandboxdDefaultOutputLimit(t *testing.T) {
+	client := startPolicyDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	config := &processv1.ProcessConfig{Command: []string{"sh", "-c", "head -c 4194305 /dev/zero; head -c 4194305 /dev/zero >&2"}}
+	resp, err := client.ExecuteWithLimits(ctx, &processv1.ExecuteWithLimitsRequest{Config: config})
+	require.NoError(t, err)
+	require.Len(t, resp.GetStdout(), 4<<20)
+	require.Len(t, resp.GetStderr(), 4<<20)
+	require.True(t, resp.GetStdoutTruncated())
+	require.True(t, resp.GetStderrTruncated())
+	_, err = client.Execute(ctx, &processv1.ExecuteRequest{Config: config})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "truncated")
 }
 
 func TestSandboxdExecutionPolicyInvalidFlags(t *testing.T) {

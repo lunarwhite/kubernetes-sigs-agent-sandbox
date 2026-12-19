@@ -73,6 +73,12 @@ const (
 	// loopback binding.
 	// Set --listen-host=127.0.0.1 to restrict to loopback (e.g. local dev).
 	defaultListenHost = "0.0.0.0"
+
+	// defaultOutputLimitBytes caps the output that unary execution holds in
+	// memory per stream when no output policy is configured. It equals the
+	// SDKs' default 4 MiB gRPC receive limit, so the cap truncates only
+	// streams that a client using SDK defaults could not receive anyway.
+	defaultOutputLimitBytes = 4 << 20
 )
 
 // config holds the daemon's flag-configurable settings.
@@ -116,11 +122,11 @@ func main() {
 	flag.DurationVar(&cfg.executionPolicy.MaxTimeLimit, "execute-max-time-limit", 0,
 		"Maximum unary execution time limit. 0 leaves the maximum unset.")
 	flag.Uint64Var(&cfg.executionPolicy.DefaultStdoutLimitBytes, "execute-default-stdout-limit-bytes", 0,
-		"Default stdout capture bytes per unary execution. 0 leaves the default unset.")
+		"Default stdout capture bytes per unary execution. When neither this nor --execute-max-stdout-limit-bytes is set, 4194304 is used; 0 disables that built-in default.")
 	flag.Uint64Var(&cfg.executionPolicy.MaxStdoutLimitBytes, "execute-max-stdout-limit-bytes", 0,
 		"Maximum stdout capture bytes per unary execution. 0 leaves the maximum unset.")
 	flag.Uint64Var(&cfg.executionPolicy.DefaultStderrLimitBytes, "execute-default-stderr-limit-bytes", 0,
-		"Default stderr capture bytes per unary execution. 0 leaves the default unset.")
+		"Default stderr capture bytes per unary execution. When neither this nor --execute-max-stderr-limit-bytes is set, 4194304 is used; 0 disables that built-in default.")
 	flag.Uint64Var(&cfg.executionPolicy.MaxStderrLimitBytes, "execute-max-stderr-limit-bytes", 0,
 		"Maximum stderr capture bytes per unary execution. 0 leaves the maximum unset.")
 	flag.StringVar(&cfg.authTokenSHA256, "auth-token-sha256", "",
@@ -130,6 +136,9 @@ func main() {
 	flag.BoolVar(&cfg.printVersion, "version", false, "Print version information and exit.")
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
+	setFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	applyDefaultOutputLimits(&cfg.executionPolicy, setFlags)
 
 	if cfg.printVersion {
 		fmt.Println(version.Print("sandboxd"))
@@ -142,6 +151,19 @@ func main() {
 	if err := run(&cfg, log); err != nil {
 		log.Error(err, "exited with error")
 		os.Exit(1)
+	}
+}
+
+// applyDefaultOutputLimits gives each output stream the built-in capture
+// default unless its default or maximum flag configures it. Without a cap,
+// unary execution buffers all of a command's output in daemon memory. An
+// explicit zero default opts out of the built-in one.
+func applyDefaultOutputLimits(p *server.ExecutionPolicy, setFlags map[string]bool) {
+	if !setFlags["execute-default-stdout-limit-bytes"] && p.MaxStdoutLimitBytes == 0 {
+		p.DefaultStdoutLimitBytes = defaultOutputLimitBytes
+	}
+	if !setFlags["execute-default-stderr-limit-bytes"] && p.MaxStderrLimitBytes == 0 {
+		p.DefaultStderrLimitBytes = defaultOutputLimitBytes
 	}
 }
 

@@ -135,7 +135,8 @@ it (e.g. `137` for `SIGKILL`), as a shell reports it.
 `stderr_limit_bytes`. Each stream keeps its prefix within its own byte budget.
 Additional output is drained and discarded without terminating the program.
 The response reports each stream's truncation flag and elapsed duration.
-Unspecified limits preserve unlimited capture until deployment policy is set.
+An omitted limit inherits deployment policy. Unless the deployment sets a
+stream's output default or maximum, that stream is capped at 4 MiB.
 Older runtimes reject the new RPC with `UNIMPLEMENTED` before running a command;
 clients must not retry it through `Execute` without the requested limits.
 
@@ -154,18 +155,23 @@ If output draining times out, the daemon attempts bounded termination of the
 remaining process group before reporting the failure.
 
 Both unary RPCs resolve each limit independently: request value, deployment
-default, deployment maximum, then unlimited if none is configured. A request
-above its deployment maximum returns `INVALID_ARGUMENT` before starting the
-program. Explicit request limits must be positive; omitting a field inherits
-policy. Deployment flags use zero to leave a setting unconfigured. Invalid
-configuration, including a default above its maximum, prevents startup.
+default, deployment maximum. If none is configured, the time limit is unlimited
+and each output stream uses a built-in default of 4 MiB, which keeps sandboxd
+from holding unbounded output in memory. A request above its deployment maximum
+returns `INVALID_ARGUMENT` before starting the program. Explicit request limits
+must be positive; omitting a field inherits policy. Deployment flags use zero to
+leave a setting unconfigured, and an explicit zero output default disables the
+built-in one. Invalid configuration, including a default above its maximum,
+prevents startup.
 
 `Execute` also enforces deployment policy. It returns `RESOURCE_EXHAUSTED` when
 execution times out or output is truncated, because its response cannot express
 partial results. On output truncation it still waits for the program to finish.
 Use `ExecuteWithLimits` to receive retained output and structured outcomes;
 an error from `Execute` does not mean the command had no side effects.
-Without deployment policy, existing calls retain their behavior.
+Under the built-in output default, `Execute` fails only when a stream exceeds
+4 MiB, which a client with the default 4 MiB gRPC receive limit could not
+receive anyway.
 
 Capture budgets count raw bytes, so a retained prefix can end within a UTF-8
 character. They do not bound the program's memory or total memory across
@@ -331,9 +337,9 @@ Complete, runnable manifests for both (plus an end-to-end SDK client) live in
 | `--stream-chunk-size` | `4096` | Buffer size in bytes for streaming process stdout/stderr chunks. |
 | `--execute-default-time-limit` | `0` | Default unary execution time limit, as a Go duration such as `2s`. Zero leaves it unset. |
 | `--execute-max-time-limit` | `0` | Maximum unary execution time limit. Also used when no request or default limit is set. |
-| `--execute-default-stdout-limit-bytes` | `0` | Default stdout capture limit per unary execution. |
+| `--execute-default-stdout-limit-bytes` | unset | Default stdout capture limit per unary execution. When neither this nor the maximum is set, sandboxd uses 4 MiB; `0` disables that built-in default. |
 | `--execute-max-stdout-limit-bytes` | `0` | Maximum stdout capture limit per unary execution. |
-| `--execute-default-stderr-limit-bytes` | `0` | Default stderr capture limit per unary execution. |
+| `--execute-default-stderr-limit-bytes` | unset | Default stderr capture limit per unary execution. When neither this nor the maximum is set, sandboxd uses 4 MiB; `0` disables that built-in default. |
 | `--execute-max-stderr-limit-bytes` | `0` | Maximum stderr capture limit per unary execution. |
 | `--auth-token-sha256` | (none) | Hex SHA-256 digest of the bearer token clients must send. See [Client authentication](#client-authentication). |
 | `--auth-token-file` | (none) | File holding the bearer token (e.g. a mounted Secret). Alternative to `--auth-token-sha256`; set at most one. Neither leaves the API unauthenticated. |
