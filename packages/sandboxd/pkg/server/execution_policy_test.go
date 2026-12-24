@@ -76,6 +76,46 @@ func TestExecutionPolicyOutputResolution(t *testing.T) {
 	}
 }
 
+func TestResolveByteLimit(t *testing.T) {
+	const builtin = DefaultOutputLimitBytes
+	for _, tc := range []struct {
+		name         string
+		def, max     uint64
+		requested    *uint64
+		want         uint64
+		wantRejected bool
+	}{
+		{"unconfigured request over built-in", 0, 0, proto.Uint64(builtin + 1), 0, true},
+		{"default above built-in request at default", 8 << 20, 0, proto.Uint64(8 << 20), 8 << 20, false},
+		{"default above built-in request over default", 8 << 20, 0, proto.Uint64(8<<20 + 1), 0, true},
+		{"default below built-in request at built-in", 1 << 20, 0, proto.Uint64(builtin), builtin, false},
+		{"default below built-in request over built-in", 1 << 20, 0, proto.Uint64(builtin + 1), 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveByteLimit("stdout_limit_bytes", tc.requested, tc.def, tc.max)
+			if tc.wantRejected {
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestExecutionDefaultOutputLimit(t *testing.T) {
+	client := newPolicyClient(t, ExecutionPolicy{})
+	config := &processv1.ProcessConfig{Command: []string{"head", "-c", "4194305", "/dev/zero"}}
+	resp, err := client.ExecuteWithLimits(testCtx(t), &processv1.ExecuteWithLimitsRequest{Config: config},
+		grpc.MaxCallRecvMsgSize(8<<20))
+	require.NoError(t, err)
+	require.Len(t, resp.GetStdout(), DefaultOutputLimitBytes)
+	require.True(t, resp.GetStdoutTruncated())
+
+	_, err = client.Execute(testCtx(t), &processv1.ExecuteRequest{Config: config})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+}
+
 func TestExecutionPolicyTimeResolution(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

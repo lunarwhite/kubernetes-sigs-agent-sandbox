@@ -333,8 +333,7 @@ describe("TypeScript SDK E2E — sandboxd interop smoke test", () => {
       // negotiate HTTP/1.1.
       const transport = createGrpcTransport({
         baseUrl: `http://127.0.0.1:${grpcTunnel.localPort}`,
-        // Parity with grpc-go/grpc-python's 4 MiB receive default; sandboxd
-        // buffers Execute's stdout/stderr unboundedly server-side, and
+        // Parity with grpc-go/grpc-python's 4 MiB receive default;
         // Connect-ES's own default is ~4 GiB.
         readMaxBytes: 4 * 1024 * 1024,
       });

@@ -116,13 +116,13 @@ func main() {
 	flag.DurationVar(&cfg.executionPolicy.MaxTimeLimit, "execute-max-time-limit", 0,
 		"Maximum unary execution time limit. 0 leaves the maximum unset.")
 	flag.Uint64Var(&cfg.executionPolicy.DefaultStdoutLimitBytes, "execute-default-stdout-limit-bytes", 0,
-		"Default stdout capture bytes per unary execution. 0 leaves the default unset.")
+		fmt.Sprintf("Default stdout capture bytes per unary execution. 0 uses the maximum if set, else %d.", server.DefaultOutputLimitBytes))
 	flag.Uint64Var(&cfg.executionPolicy.MaxStdoutLimitBytes, "execute-max-stdout-limit-bytes", 0,
-		"Maximum stdout capture bytes per unary execution. 0 leaves the maximum unset.")
+		fmt.Sprintf("Maximum stdout capture bytes per unary execution. 0 uses the larger of %d and the default.", server.DefaultOutputLimitBytes))
 	flag.Uint64Var(&cfg.executionPolicy.DefaultStderrLimitBytes, "execute-default-stderr-limit-bytes", 0,
-		"Default stderr capture bytes per unary execution. 0 leaves the default unset.")
+		fmt.Sprintf("Default stderr capture bytes per unary execution. 0 uses the maximum if set, else %d.", server.DefaultOutputLimitBytes))
 	flag.Uint64Var(&cfg.executionPolicy.MaxStderrLimitBytes, "execute-max-stderr-limit-bytes", 0,
-		"Maximum stderr capture bytes per unary execution. 0 leaves the maximum unset.")
+		fmt.Sprintf("Maximum stderr capture bytes per unary execution. 0 uses the larger of %d and the default.", server.DefaultOutputLimitBytes))
 	flag.StringVar(&cfg.authTokenSHA256, "auth-token-sha256", "",
 		"Hex SHA-256 digest of a bearer token required on every gRPC call and REST request except GET /v1/health. The token itself never reaches the daemon. Mutually exclusive with --auth-token-file; both empty disables authentication.")
 	flag.StringVar(&cfg.authTokenFile, "auth-token-file", "",

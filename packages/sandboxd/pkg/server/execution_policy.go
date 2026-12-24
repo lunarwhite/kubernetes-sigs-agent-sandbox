@@ -25,6 +25,11 @@ import (
 	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 )
 
+// DefaultOutputLimitBytes caps unary execution capture per stream when neither
+// of the stream's byte limits is configured. It matches the default gRPC
+// receive limit.
+const DefaultOutputLimitBytes = 4 << 20
+
 // ExecutionPolicy supplies defaults and ceilings for both unary execution RPCs.
 // Zero values leave a setting unconfigured. Start and PTY are unaffected.
 type ExecutionPolicy struct {
@@ -86,12 +91,15 @@ func (p ExecutionPolicy) resolve(req *processv1.ExecuteWithLimitsRequest) (execu
 }
 
 func resolveByteLimit(name string, requested *uint64, def, maxLimit uint64) (uint64, error) {
+	if maxLimit == 0 {
+		maxLimit = max(DefaultOutputLimitBytes, def)
+	}
 	if requested != nil {
 		if *requested == 0 {
 			return 0, status.Errorf(codes.InvalidArgument, "%s must be positive", name)
 		}
-		if maxLimit > 0 && *requested > maxLimit {
-			return 0, status.Errorf(codes.InvalidArgument, "%s exceeds deployment maximum", name)
+		if *requested > maxLimit {
+			return 0, status.Errorf(codes.InvalidArgument, "%s exceeds the %d-byte maximum", name, maxLimit)
 		}
 		return *requested, nil
 	}

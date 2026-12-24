@@ -383,7 +383,7 @@ func (s *ProcessServer) Execute(ctx context.Context, req *processv1.ExecuteReque
 		return nil, status.Error(codes.ResourceExhausted, "Execute exceeded its execution time limit; ExecuteWithLimits reports structured outcomes")
 	}
 	if result.StdoutTruncated || result.StderrTruncated {
-		return nil, status.Error(codes.ResourceExhausted, "Execute output was truncated by deployment policy; ExecuteWithLimits reports retained output")
+		return nil, status.Error(codes.ResourceExhausted, "Execute output exceeded its capture limit; ExecuteWithLimits reports retained output")
 	}
 	return &processv1.ExecuteResponse{ExitCode: result.ExitCode, Stdout: result.Stdout, Stderr: result.Stderr}, nil
 }
@@ -422,7 +422,6 @@ func requestedTimeLimit(d *durationpb.Duration) (time.Duration, error) {
 }
 
 // executionStream accepts the entire stream while retaining only its prefix.
-// A zero internal limit preserves the unconfigured, unlimited behavior.
 type executionStream struct {
 	buffer         bytes.Buffer
 	limit          uint64
@@ -434,12 +433,10 @@ type executionStream struct {
 
 func (b *executionStream) Write(p []byte) (int, error) {
 	n := len(p)
-	if b.limit != 0 {
-		remaining := b.limit - uint64(b.buffer.Len())
-		if uint64(n) > remaining {
-			p = p[:int(remaining)]
-			b.truncated = true
-		}
+	remaining := b.limit - uint64(b.buffer.Len())
+	if uint64(n) > remaining {
+		p = p[:int(remaining)]
+		b.truncated = true
 	}
 	_, err := b.buffer.Write(p)
 	return n, err
