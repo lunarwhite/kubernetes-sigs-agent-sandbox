@@ -36,8 +36,8 @@ Before using the client in Gateway Mode or Tunnel Mode, deploy the `sandbox-rout
 
 2.  **Create a Sandbox Warmpool:**
 
-    Create a `SandboxTemplate` and `SandboxWarmPool` in your target namespace. The test_client.py
-    uses the [python-runtime-sandbox](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/python-runtime-sandbox) image.
+    Create a `SandboxTemplate` and `SandboxWarmPool` in your target namespace. The template runs
+    the [python-runtime-sandbox](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/python-runtime-sandbox) image.
 
     ```bash
     export SANDBOX_NAMESPACE=default SANDBOX_TEMPLATE_NAME=python-sandbox-template SANDBOX_WARMPOOL_NAME=python-sandbox-warmpool
@@ -892,16 +892,7 @@ For snapshot-backed suspension on GKE, use the
 
 ## Testing
 
-A test script is included to verify the full lifecycle (Creation -> Execution -> File I/O -> Cleanup).
-
-### Run in Tunnel Mode:
-
-```bash
-python test_client.py --namespace default
-```
-
-### Run in Gateway Mode:
-
-```bash
-python test_client.py --gateway-name external-http-gateway
-```
+From the repository root, `make test-unit` runs the SDK unit tests and `mypy`, and
+`make test-e2e` runs the end-to-end suites, including
+[test/e2e/clients/python](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/test/e2e/clients/python),
+in a kind cluster it creates. See [Testing](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/testing.md).

@@ -238,17 +238,18 @@ pip install -e clients/python/agentic-sandbox-client
 
 ## Step 9: Test the Setup
 
-### 9.1 Run the SDK Test Client
+### 9.1 Create a Sandbox with the SDK
 
-The repository includes a test script that validates the full sandbox lifecycle (creation, command execution, file I/O, cleanup). See [`clients/python/agentic-sandbox-client/test_client.py`](../../clients/python/agentic-sandbox-client/test_client.py) and the [SDK Testing docs](../../clients/python/agentic-sandbox-client/README.md#testing) for details.
-
-Run it against the quickstart namespace and template:
+Claim a sandbox from the WarmPool and run a command. The `with` block deletes the SandboxClaim on exit:
 
 ```bash
-python clients/python/agentic-sandbox-client/test_client.py \
-    --warmpool-name python-warmpool \
-    --namespace agent-sandbox-demo \
-    --router-namespace agent-sandbox-system
+python - <<'EOF'
+from k8s_agent_sandbox import SandboxClient
+
+with SandboxClient() as client:
+    sandbox = client.create_sandbox(warmpool="python-warmpool", namespace="agent-sandbox-demo")
+    print(sandbox.commands.run("echo 'Hello from the sandbox!'").stdout)
+EOF
 ```
 
 ### 9.2 Verify WarmPool Performance
@@ -256,7 +257,7 @@ python clients/python/agentic-sandbox-client/test_client.py \
 To confirm that the WarmPool is pre-warming pods, check whether the pod existed before the claim:
 
 ```bash
-# The test client deletes its claims on exit, so create a throwaway claim to inspect
+# Step 9.1 deletes its claim on exit, so create a throwaway claim to inspect
 CLAIM_NAME=warmpool-perf-test
 cat <<EOF | kubectl apply -f -
 apiVersion: extensions.agents.x-k8s.io/v1beta1

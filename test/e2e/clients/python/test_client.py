@@ -29,8 +29,6 @@ from k8s_agent_sandbox.models import (
 )
 from k8s_agent_sandbox.sandbox import Sandbox
 
-pytestmark = pytest.mark.example
-
 
 @pytest.fixture
 def sandbox_connection_config(request, temp_namespace):

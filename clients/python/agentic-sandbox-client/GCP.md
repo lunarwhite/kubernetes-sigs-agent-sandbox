@@ -75,12 +75,6 @@ if __name__ == "__main__":
     main()
 ```
 
-Alternatively, you can also run the `test_client.py` in this directory with:
-
-```bash
-python test_client.py --enable-tracing
-```
-
 #### 5. View the Traces
 
 After running your client script, traces will be sent to Google Cloud.

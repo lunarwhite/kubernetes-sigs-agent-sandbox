@@ -30,12 +30,6 @@ from test.e2e.clients.python.framework.sdk_helpers import (
 )
 
 
-def pytest_configure(config):
-    config.addinivalue_line(
-        "markers", "example: testing examples migrated from legacy test_client"
-    )
-
-
 def pytest_addoption(parser):
     parser.addoption(
         "--warmpool-name",

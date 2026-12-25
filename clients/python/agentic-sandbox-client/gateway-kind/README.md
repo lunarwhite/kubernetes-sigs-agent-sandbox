@@ -8,22 +8,24 @@ This guide explains how to manually set up the Sandbox Router and Gateway API on
 
 1.  **Setup Agentic Sandbox and Python SDK Client:**
     a.  **Deploy Kind Cluster and Build Images:**
-        Run the following commands from the root of the repository to set up the Kind cluster and build/load all necessary images (including the Sandbox Router). We also export the `IMAGE_TAG` for subsequent steps:
+        From the repository root, create the kind cluster, export `IMAGE_TAG`, and load the router and Python runtime images, which `make deploy-kind` doesn't build:
         ```bash
         make build
         make deploy-kind EXTENSIONS=true 
         export IMAGE_TAG=$(python3 -c "import sys; sys.path.append('dev/tools/shared'); from utils import get_image_tag; print(get_image_tag())")
+        dev/tools/push-images --image-prefix=kind.local/ --kind-cluster-name=agent-sandbox --image-tag="$IMAGE_TAG" --images sandbox-router python-runtime-sandbox
         ```
 
     b.  **Deploy Sandbox Router:**
-        Deploy sandbox router image manually using the correct image tag. Run the following commands:
+        Deploy the router with the image tag from step 1.a into `agent-sandbox-system`, the only namespace the sandboxes' default NetworkPolicy admits the router from. The router starts without `ROUTER_AUTH_TOKEN` only when `ALLOW_UNAUTHENTICATED_ROUTER=true`, which the last command sets. Use it only on a local cluster. Run the following commands:
         ```bash
         # From the root of the repository
         # Ensure IMAGE_TAG is set (see step 1.a)
         cd clients/python/agentic-sandbox-client/sandbox-router
         export SANDBOX_ROUTER_IMG=kind.local/sandbox-router:$IMAGE_TAG
-        sed "s|\${ROUTER_IMAGE}|${SANDBOX_ROUTER_IMG}|g" sandbox_router.yaml | kubectl apply -f -
+        sed "s|\${ROUTER_IMAGE}|${SANDBOX_ROUTER_IMG}|g" sandbox_router.yaml | kubectl apply -n agent-sandbox-system -f -
         cd -
+        kubectl set env -n agent-sandbox-system deployment/sandbox-router-deployment ALLOW_UNAUTHENTICATED_ROUTER=true
         ```
 
     c.  **Deploy Python Sandbox Template:**
@@ -50,16 +52,16 @@ This guide explains how to manually set up the Sandbox Router and Gateway API on
     *See [cloud-provider-kind documentation](https://github.com/kubernetes-sigs/cloud-provider-kind) for more details.*
 
 3.  **Deploy KinD Gateway Resources:**
-    Apply the Gateway, and HTTPRoute from this directory:
+    Apply the Gateway, and HTTPRoute from this directory into the router's namespace:
     ```bash
     cd clients/python/agentic-sandbox-client/gateway-kind
-    kubectl apply -f gateway-kind.yaml
+    kubectl apply -n agent-sandbox-system -f gateway-kind.yaml
     ```
     
 4.  **Test the Setup:**
     a.  **Check Gateway Status:** After a short time, verify that the Gateway has been assigned an IP address by `cloud-provider-kind`:
     ```bash  
-    kubectl get gateway
+    kubectl get gateway -n agent-sandbox-system
     ```
     You should see output similar to this, with an ADDRESS populated:
     ```bash
@@ -68,9 +70,29 @@ This guide explains how to manually set up the Sandbox Router and Gateway API on
     ```
     If the ADDRESS is empty, wait a bit longer or check the `cloud-provider-kind` logs.
     
-    b.  **Run Test Client:** Use the `agentic-sandbox-client` in Gateway mode to test the end-to-end flow:
-    ```bash  
-    python ../test_client.py --gateway-name="kind-gateway"
+    b.  **Create a Sandbox in Gateway mode:** Create a `SandboxWarmPool` for the template from step 1.c, then use the SDK through the Gateway:
+    ```bash
+    kubectl apply -f - <<EOF
+    apiVersion: extensions.agents.x-k8s.io/v1beta1
+    kind: SandboxWarmPool
+    metadata:
+      name: python-sandbox-pool
+      namespace: default
+    spec:
+      replicas: 1
+      sandboxTemplateRef:
+        name: python-sandbox-template
+    EOF
+
+    python - <<'EOF'
+    from k8s_agent_sandbox import SandboxClient
+    from k8s_agent_sandbox.models import SandboxGatewayConnectionConfig
+
+    config = SandboxGatewayConnectionConfig(gateway_name="kind-gateway", gateway_namespace="agent-sandbox-system")
+    with SandboxClient(connection_config=config) as client:
+        sandbox = client.create_sandbox(warmpool="python-sandbox-pool", namespace="default")
+        print(sandbox.commands.run("echo 'Hello from the sandbox!'").stdout)
+    EOF
     ```
 
 5. **Clean up:** To stop the cloud-provider-kind process, run:
@@ -78,11 +100,3 @@ This guide explains how to manually set up the Sandbox Router and Gateway API on
     # From the root of the repository
     make kill-cloud-provider-kind
     ```
-
-### Automated Setup & Test
-
-For a fully automated setup and test run, you can use the `run-test-kind.sh` script provided in this directory:
-
-```bash
-./run-test-kind.sh
-```
