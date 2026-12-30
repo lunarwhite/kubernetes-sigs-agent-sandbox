@@ -41,9 +41,9 @@ const (
 	// processShutdownGrace is how long child processes get to exit after
 	// SIGTERM before being SIGKILLed during daemon shutdown.
 	processShutdownGrace = 2 * time.Second
-	// pipeDrainGrace bounds how long Start waits for the stdout/stderr pipe
-	// readers, or the PTY reader, to reach EOF after the child process has
-	// exited (a grandchild may still hold the write end or the PTY slave).
+	// pipeDrainGrace bounds how long Start keeps reading output after the
+	// child process has exited (a grandchild may still hold the write end or
+	// the PTY slave). Start then delivers the output still queued.
 	pipeDrainGrace = 5 * time.Second
 	// waitDelay bounds how long cmd.Wait blocks on I/O drain after the
 	// child exits. Without it, a grandchild holding the stdout/stderr

@@ -621,6 +621,230 @@ func TestResizeTTYWithPTY(t *testing.T) {
 	drainStart(t, stream)
 }
 
+// killGroupOnCleanup kills the process group whose ID the command wrote to
+// root/pgid, so a background process doesn't outlive the test.
+func killGroupOnCleanup(t *testing.T, root string) {
+	t.Cleanup(func() {
+		data, err := os.ReadFile(filepath.Join(root, "pgid"))
+		if err != nil {
+			return
+		}
+		if pgid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pgid > 0 {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+	})
+}
+
+// TestStartEndsWhileABackgroundProcessHoldsTheOutput guards the bound that
+// pipeDrainGrace sets: a background process that keeps the pipe or the PTY
+// open after the command exits, and writes once near the end of the grace
+// period, must not hold the stream open past it. The PTY case resizes first,
+// because a resize can put a PTY master back into blocking mode.
+func TestStartEndsWhileABackgroundProcessHoldsTheOutput(t *testing.T) {
+	for name, pty := range map[string]bool{"pipe": false, "PTY": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			client := newProcessClient(t, root)
+			killGroupOnCleanup(t, root)
+			ctx, cancel := context.WithTimeout(context.Background(), pipeDrainGrace+15*time.Second)
+			defer cancel()
+
+			script := "echo $$ > pgid; read _; (sleep 4; echo late; sleep 60) & exit 0"
+			if pty {
+				// The background process ignores the SIGHUP that the session
+				// leader's exit sends it.
+				script = "trap '' HUP; " + script
+			}
+			req := &processv1.StartRequest{Config: &processv1.ProcessConfig{Command: []string{"sh", "-c", script}}}
+			if pty {
+				req.Pty = &processv1.PTY{Cols: 80, Rows: 24}
+			}
+			stream, err := client.Start(ctx, req)
+			require.NoError(t, err)
+			pid := recvInit(t, stream)
+			if pty {
+				_, err = client.ResizeTTY(ctx, &processv1.ResizeTTYRequest{ProcessId: pid, Cols: 120, Rows: 40})
+				require.NoError(t, err)
+			}
+			_, err = client.WriteStdin(ctx, &processv1.WriteStdinRequest{
+				ProcessId: pid,
+				Payload:   &processv1.WriteStdinRequest_Input{Input: []byte("\n")},
+			})
+			require.NoError(t, err)
+
+			started := time.Now()
+			for {
+				msg, err := stream.Recv()
+				require.NoError(t, err, "stream still open after %v", time.Since(started))
+				if exit := msg.GetExit(); exit != nil {
+					require.Equal(t, int32(0), exit.GetExitCode())
+					break
+				}
+			}
+			require.Less(t, time.Since(started), pipeDrainGrace+3*time.Second,
+				"the background process kept the stream open")
+		})
+	}
+}
+
+// startRecorder is a Start stream that records what it is sent, and sends the
+// process ID to init when init is non-nil. Each output event takes delay to
+// send, and the second one first waits for stall, like a client that stops
+// reading.
+type startRecorder struct {
+	grpc.ServerStream
+	ctx     context.Context
+	init    chan int32
+	delay   time.Duration
+	stall   time.Duration
+	stalled bool
+	stdout  bytes.Buffer
+	exit    *processv1.ExitEvent
+}
+
+func (s *startRecorder) Context() context.Context { return s.ctx }
+
+func (s *startRecorder) Send(resp *processv1.StartResponse) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if init := resp.GetInit(); init != nil && s.init != nil {
+		s.init <- init.GetProcessId()
+	}
+	if out := resp.GetStdout(); out != nil {
+		if s.stall > 0 && !s.stalled && s.stdout.Len() > 0 {
+			s.stalled = true
+			time.Sleep(s.stall)
+		}
+		time.Sleep(s.delay)
+		s.stdout.Write(out)
+	}
+	if exit := resp.GetExit(); exit != nil {
+		s.exit = exit
+	}
+	return nil
+}
+
+// TestStartDeliversAllOutputToASlowClient guards against Start discarding
+// output that the command wrote before it exited when the client reads
+// slowly. The client takes one chunk and then stops reading for longer than
+// pipeDrainGrace, while the rest of the output waits in the pipe or the PTY.
+func TestStartDeliversAllOutputToASlowClient(t *testing.T) {
+	for name, pty := range map[string]bool{"pipe": false, "PTY": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const chunk = 64
+			srv := NewProcessServer(t.TempDir(), processmanager.NewProcessRegistry(), chunk, logr.Discard())
+			stream := &startRecorder{ctx: testCtx(t), stall: pipeDrainGrace + 2*time.Second}
+			// 8 KiB fits in a pipe and in a PTY, so the command exits while
+			// the client isn't reading. A PTY returns it over several reads.
+			req := &processv1.StartRequest{Config: &processv1.ProcessConfig{Command: []string{"head", "-c", "8192", "/dev/zero"}}}
+			if pty {
+				req.Pty = &processv1.PTY{Cols: 80, Rows: 24}
+			}
+
+			require.NoError(t, srv.Start(req, stream))
+			require.NotNil(t, stream.exit, "no ExitEvent")
+			require.Equal(t, int32(0), stream.exit.GetExitCode())
+			require.Equal(t, 8192, stream.stdout.Len(), "Start reported exit 0 with part of the output missing")
+		})
+	}
+}
+
+// TestReadQueuedReadsAnEnlargedPipe guards against Start dropping output a
+// command left in a pipe it enlarged, which holds more than the first read.
+func TestReadQueuedReadsAnEnlargedPipe(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("F_SETPIPE_SZ is Linux-only")
+	}
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { closeAll(r, w) })
+	const fSetPipeSz = 1031
+	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, w.Fd(), fSetPipeSz, maxQueuedPipe)
+	require.Zero(t, errno, "F_SETPIPE_SZ")
+	_, err = w.Write(make([]byte, maxQueuedPipe))
+	require.NoError(t, err)
+
+	require.Len(t, readQueued(r, false), maxQueuedPipe)
+}
+
+// TestStartEndsWhileABackgroundProcessKeepsWritingToASlowClient guards the
+// bound when the client is the bottleneck: a background process that prints
+// short lines faster than the client accepts them must not keep the stream open
+// past pipeDrainGrace.
+func TestStartEndsWhileABackgroundProcessKeepsWritingToASlowClient(t *testing.T) {
+	for name, pty := range map[string]bool{"pipe": false, "PTY": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			killGroupOnCleanup(t, root)
+			ctx, cancel := context.WithTimeout(context.Background(), pipeDrainGrace+15*time.Second)
+			defer cancel()
+			srv := NewProcessServer(root, processmanager.NewProcessRegistry(), 0, logr.Discard())
+			stream := &startRecorder{ctx: ctx, delay: 100 * time.Millisecond}
+			req := &processv1.StartRequest{Config: &processv1.ProcessConfig{Command: []string{"sh", "-c",
+				"trap '' HUP; echo $$ > pgid; (while :; do echo; sleep 0.05; done) & exit 0"}}}
+			if pty {
+				req.Pty = &processv1.PTY{Cols: 80, Rows: 24}
+			}
+
+			started := time.Now()
+			require.NoError(t, srv.Start(req, stream))
+			require.NotNil(t, stream.exit, "no ExitEvent")
+			require.Equal(t, int32(0), stream.exit.GetExitCode())
+			require.Less(t, time.Since(started), pipeDrainGrace+3*time.Second,
+				"the background process kept the stream open")
+		})
+	}
+}
+
+// TestStartWithPTY_EndsAWriteTheProgramNeverReads guards against a WriteStdin
+// that stays blocked after the process exits, because Close doesn't interrupt
+// a write on a blocking PTY master.
+func TestStartWithPTY_EndsAWriteTheProgramNeverReads(t *testing.T) {
+	root := t.TempDir()
+	srv := NewProcessServer(root, processmanager.NewProcessRegistry(), 0, logr.Discard())
+	ctx := testCtx(t)
+	stream := &startRecorder{ctx: ctx, init: make(chan int32, 1)}
+	started := make(chan error, 1)
+	go func() {
+		started <- srv.Start(&processv1.StartRequest{
+			// In raw mode the terminal neither echoes the input nor ends a
+			// line, and nothing reads it, so a large write blocks.
+			Config: &processv1.ProcessConfig{Command: []string{"sh", "-c", "stty raw -echo; touch ready; sleep 2"}},
+			Pty:    &processv1.PTY{Cols: 80, Rows: 24},
+		}, stream)
+	}()
+	var pid int32
+	select {
+	case pid = <-stream.init:
+	case err := <-started:
+		t.Fatalf("Start ended before its InitEvent: %v", err)
+	}
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(root, "ready"))
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond)
+
+	written := make(chan error, 1)
+	go func() {
+		_, err := srv.WriteStdin(ctx, &processv1.WriteStdinRequest{
+			ProcessId: pid,
+			Payload:   &processv1.WriteStdinRequest_Input{Input: make([]byte, 1<<20)},
+		})
+		written <- err
+	}()
+	require.NoError(t, <-started)
+	select {
+	case err := <-written:
+		require.Error(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("WriteStdin still blocked after the process exited")
+	}
+}
+
 // TestStart_KillsGrandchildrenOnCancel verifies that cancelling the stream
 // context terminates not just the child process but also any grandchildren,
 // preventing orphan process leaks.

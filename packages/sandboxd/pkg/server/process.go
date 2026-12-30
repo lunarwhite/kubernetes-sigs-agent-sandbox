@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -222,6 +223,11 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 		if err != nil {
 			return mapCommandError(err, "failed to start command with PTY")
 		}
+		if ptyFile, err = pollablePTY(ptyFile); err != nil {
+			_ = proc.Signal(syscall.SIGKILL)
+			_ = s.registry.WaitChild(cmd)
+			return status.Errorf(codes.Internal, "failed to set up PTY: %v", err)
+		}
 		proc.PTY = ptyFile
 		proc.Stdin = ptyFile
 	} else {
@@ -290,27 +296,35 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 	var streamWg sync.WaitGroup
 	var sendMu sync.Mutex
 
-	// streamOutput copies reader into stdout/stderr stream events until the
-	// reader is exhausted (EOF on pipes, EIO/ErrClosed on a PTY).
-	streamOutput := func(reader io.Reader, isStderr bool) {
+	send := func(chunk []byte, isStderr bool) error {
+		var event *processv1.StartResponse
+		if isStderr {
+			event = &processv1.StartResponse{Event: &processv1.StartResponse_Stderr{Stderr: chunk}}
+		} else {
+			event = &processv1.StartResponse{Event: &processv1.StartResponse_Stdout{Stdout: chunk}}
+		}
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return stream.Send(event)
+	}
+
+	// streamOutput copies file into stdout/stderr stream events until the file
+	// is exhausted (EOF on pipes, EIO on a PTY) or its read deadline passes.
+	// The command has exited by then, so the file holds whatever output Start
+	// hasn't read yet.
+	streamOutput := func(file *os.File, isStderr bool) {
 		defer streamWg.Done()
 		buf := make([]byte, s.streamChunkSize)
 		for {
-			n, rErr := reader.Read(buf)
-			if n > 0 {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				var event *processv1.StartResponse
-				if isStderr {
-					event = &processv1.StartResponse{Event: &processv1.StartResponse_Stderr{Stderr: chunk}}
-				} else {
-					event = &processv1.StartResponse{Event: &processv1.StartResponse_Stdout{Stdout: chunk}}
-				}
-				sendMu.Lock()
-				sErr := stream.Send(event)
-				sendMu.Unlock()
-				if sErr != nil {
-					return
+			n, rErr := file.Read(buf)
+			if n > 0 && send(bytes.Clone(buf[:n]), isStderr) != nil {
+				return
+			}
+			if errors.Is(rErr, os.ErrDeadlineExceeded) {
+				for chunk := range slices.Chunk(readQueued(file, usePTY), s.streamChunkSize) {
+					if send(chunk, isStderr) != nil {
+						return
+					}
 				}
 			}
 			if rErr != nil {
@@ -325,12 +339,11 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 		go streamOutput(ptyFile, false)
 		// For a PTY the reader unblocks with EIO once the child exits and
 		// the kernel's buffered output is drained. Closing the master right
-		// after Wait would discard that buffer, dropping the output of a
-		// short-lived process, so give the reader a chance to finish first.
-		// Closing the PTY only on timeout unblocks a straggling read (e.g. a
-		// grandchild still holds the slave side).
+		// after the exit would discard that buffer, dropping the output of a
+		// short-lived process, so close it only after the reader has ended.
 		waitForExit(cmd.Process.Pid)
-		waitForReaders(&streamWg, func() { _ = proc.ClosePTY() })
+		_ = ptyFile.SetReadDeadline(time.Now().Add(pipeDrainGrace))
+		streamWg.Wait()
 		_ = proc.ClosePTY()
 		stopCancelKill()
 		waitErr = s.registry.WaitChild(cmd)
@@ -340,7 +353,10 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 		go streamOutput(stderrR, true)
 
 		waitForExit(cmd.Process.Pid)
-		waitForReaders(&streamWg, func() { closeAll(stdoutR, stderrR) })
+		deadline := time.Now().Add(pipeDrainGrace)
+		_ = stdoutR.SetReadDeadline(deadline)
+		_ = stderrR.SetReadDeadline(deadline)
+		streamWg.Wait()
 		closeAll(stdoutR, stderrR)
 		stopCancelKill()
 		waitErr = s.registry.WaitChild(cmd)
@@ -888,22 +904,70 @@ func (s *ProcessServer) killDescendants(ctx context.Context, rootPID int) {
 	}
 }
 
-// waitForReaders blocks until every output reader in wg has finished. Readers
-// get pipeDrainGrace to reach EOF on their own; after that forceClose is called
-// to unblock any that are stuck (a grandchild may still hold the write side),
-// and waitForReaders waits for them to return.
-func waitForReaders(wg *sync.WaitGroup, forceClose func()) {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(pipeDrainGrace):
-		forceClose()
-		<-done
+// maxQueuedPipe and maxQueuedPTY bound the output a file can hold. An
+// unprivileged process can't make a pipe larger than fs.pipe-max-size, 1 MiB by
+// default. A PTY holds tens of KiB on Linux, and gVisor's PTY queue holds
+// 128 KiB, which newline expansion can double.
+const (
+	maxQueuedPipe = 1 << 20
+	maxQueuedPTY  = 272 << 10
+)
+
+// readQueued returns the output that file holds now, without waiting for more.
+// A pipe takes at most two reads, so a background process can't add much
+// meanwhile. A PTY returns a few KiB per read.
+func readQueued(file *os.File, isPTY bool) []byte {
+	conn, err := file.SyscallConn()
+	if err != nil {
+		return nil
 	}
+	// The expired deadline would fail the read.
+	_ = file.SetReadDeadline(time.Time{})
+	limit := maxQueuedPipe
+	if isPTY {
+		limit = maxQueuedPTY
+	}
+	// 4 KiB more than a default 64 KiB pipe holds, so one read empties it.
+	out := make([]byte, 0, 68<<10)
+	for len(out) < limit {
+		if len(out) == cap(out) {
+			out = slices.Grow(out, limit-len(out))
+		}
+		free := out[len(out):min(cap(out), limit)]
+		var n int
+		var readErr error
+		err := conn.Read(func(fd uintptr) bool {
+			n, readErr = syscall.Read(int(fd), free)
+			return true // Don't wait for output.
+		})
+		if err != nil || readErr != nil || n <= 0 {
+			break
+		}
+		out = out[:len(out)+n]
+		// A read empties a pipe unless it fills the buffer, and once grown the
+		// buffer has room for any pipe an unprivileged process can make.
+		if !isPTY && (n < len(free) || cap(out) >= limit) {
+			break
+		}
+	}
+	return out
+}
+
+// pollablePTY returns a PTY master whose reads and writes Close and deadlines
+// can interrupt, and closes f. creack/pty calls f.Fd, which puts f in blocking
+// mode, and would do so again on every resize. Fd leaves the mode alone for a
+// file that os.NewFile made from an already non-blocking descriptor.
+func pollablePTY(f *os.File) (*os.File, error) {
+	defer func() { _ = f.Close() }()
+	fd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_DUPFD_CLOEXEC, 0)
+	if errno != 0 {
+		return nil, os.NewSyscallError("fcntl", errno)
+	}
+	if err := syscall.SetNonblock(int(fd), true); err != nil {
+		_ = syscall.Close(int(fd))
+		return nil, os.NewSyscallError("setnonblock", err)
+	}
+	return os.NewFile(fd, f.Name()), nil
 }
 
 // exitStatus returns the process's exit code, or 128+n when signal n killed
